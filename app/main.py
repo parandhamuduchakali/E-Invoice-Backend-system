@@ -18,12 +18,14 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
 from app.api.v1.router import router as api_v1_router
 from app.config import get_settings
-from app.database import init_db
+from app.core import metrics
+from app.database import engine, init_db
 from app.exceptions import register_exception_handlers
 from app.logging_config import setup_logging
 from app.middleware import RequestContextMiddleware
@@ -42,6 +44,10 @@ setup_logging(
 )
 
 logger = logging.getLogger(__name__)
+
+# Paths the SPA fallback must never answer: anything under them belongs to the
+# API surface, so an unmatched one is a 404 rather than the app shell.
+_API_PREFIXES = ("api/", "docs", "redoc", "openapi.json", "health", "ready", "metrics")
 
 
 @asynccontextmanager
@@ -121,11 +127,55 @@ def create_app() -> FastAPI:
     # ── Routers ────────────────────────────────────────────────────────────
     app.include_router(api_v1_router)
 
-    # ── Health check ───────────────────────────────────────────────────────
-    @app.get("/health", tags=["Health"], summary="Health check")
+    # ── Health checks ──────────────────────────────────────────────────────
+    @app.get("/health", tags=["Health"], summary="Liveness check")
     async def health() -> dict[str, str]:
-        """Returns ``{"status": "ok"}`` when the service is running."""
+        """Returns ``ok`` when the process is up.
+
+        Deliberately dependency-free: a liveness probe answers "should this
+        container be restarted?", and restarting the API because the database
+        is briefly unreachable turns a recoverable blip into a crash loop.
+        Use ``/ready`` to decide whether to send it traffic.
+        """
         return {"status": "ok", "version": settings.app_version}
+
+    @app.get("/ready", tags=["Health"], summary="Readiness check")
+    async def ready() -> Response:
+        """Returns ``ok`` only when the database actually answers.
+
+        Reports 503 otherwise, so a load balancer stops routing to an instance
+        whose database is gone instead of serving 500s from it.
+        """
+        checks: dict[str, str] = {}
+        status_code = 200
+        try:
+            async with engine.connect() as connection:
+                await connection.execute(text("SELECT 1"))
+            checks["database"] = "ok"
+        except Exception as exc:  # any driver error means "not ready"
+            logger.warning("Readiness probe failed on the database: %s", exc)
+            checks["database"] = "unavailable"
+            status_code = 503
+
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "status": "ok" if status_code == 200 else "degraded",
+                "version": settings.app_version,
+                "checks": checks,
+            },
+        )
+
+    @app.get("/metrics", tags=["Health"], summary="Prometheus metrics", include_in_schema=False)
+    async def prometheus_metrics() -> Response:
+        """Request rate, latency and OCR outcomes in exposition format.
+
+        Deliberately unauthenticated and excluded from the OpenAPI schema:
+        scrapers do not carry bearer tokens. Keep it off the public internet —
+        bind it to an internal network or filter it at the proxy.
+        """
+        payload, content_type = metrics.render()
+        return Response(content=payload, media_type=content_type)
 
     # ── Frontend (optional) ────────────────────────────────────────────────
     mount_frontend(app, settings.frontend_dist)
@@ -168,7 +218,15 @@ def mount_frontend(app: FastAPI, dist: str) -> bool:
         app.mount("/assets", StaticFiles(directory=assets), name="frontend-assets")
 
     @app.get("/{full_path:path}", include_in_schema=False)
-    async def spa(full_path: str) -> FileResponse:
+    async def spa(full_path: str) -> Response:
+        # A path under an API prefix that got this far matched no route, so it
+        # is a genuine 404. Answering it with index.html would hand an API
+        # client 200 OK and a page of HTML instead of a readable error.
+        if full_path.startswith(_API_PREFIXES):
+            return JSONResponse(
+                status_code=404,
+                content={"error": "NOT_FOUND", "detail": f"No route matches /{full_path}."},
+            )
         # Serve real files at the root (favicon, robots.txt …), else the SPA shell.
         candidate = (root / full_path).resolve() if full_path else index
         if full_path and candidate.is_file() and root in candidate.parents:

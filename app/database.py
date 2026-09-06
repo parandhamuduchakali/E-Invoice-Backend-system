@@ -109,18 +109,25 @@ async def init_db() -> None:
     try:
         # Import models so their metadata is registered on Base before
         # create_all is called.
-        from app.models import client, document, invoice, password_reset, user  # noqa: F401
+        from app.models import audit, client, document, invoice, password_reset, user  # noqa: F401
 
         async with engine.begin() as conn:
             if engine.dialect.name == "sqlite":
                 await conn.run_sync(sqlite_auto_migrate)
             await conn.run_sync(Base.metadata.create_all)
 
-        # Roles were introduced after the first accounts existed: guarantee an admin.
-        from app.services.user_service import ensure_admin_exists
+        # Roles were introduced after the first accounts existed: guarantee an
+        # admin.  Email normalisation likewise arrived after some accounts were
+        # created, so bring those addresses in line too.
+        from app.services.document_service import reset_orphaned_documents
+        from app.services.user_service import ensure_admin_exists, normalise_user_emails
 
         async with AsyncSessionLocal() as session:
             promoted = await ensure_admin_exists(session)
+            await normalise_user_emails(session)
+            # Background OCR dies with the process; anything left mid-flight
+            # would otherwise stay 'pending' for ever.
+            await reset_orphaned_documents(session)
             await session.commit()
         if promoted:
             logger.warning("Startup: promoted the oldest user to admin (no admin existed).")

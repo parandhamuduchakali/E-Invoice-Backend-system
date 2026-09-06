@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.core import gst
 from app.models.user import UserRole
@@ -14,6 +15,23 @@ from app.schemas.gst import (
     optional_pincode,
     optional_state_code,
 )
+
+
+def normalise_email(value: str) -> str:
+    """Lower-cases and trims an address so it identifies exactly one account.
+
+    ``EmailStr`` only normalises the *domain*; it leaves the local part as the
+    user typed it.  Without this, ``Priya@example.com`` and
+    ``priya@example.com`` register as two different accounts, login has to
+    match the stored casing exactly, and the forgot-password lookup (which
+    lower-cases) silently never finds the account.
+    """
+    return value.strip().lower()
+
+
+NormalisedEmail = Annotated[EmailStr, AfterValidator(normalise_email)]
+"""An email address normalised to lower case — use for every login identity."""
+
 
 SELLER_PROFILE_FIELDS = frozenset({
     "legal_name", "trade_name", "gstin", "address1", "address2", "location", "pincode", "state_code", "phone",
@@ -34,7 +52,7 @@ class UserRegisterRequest(BaseModel):
         password: Raw password — must be at least 8 characters.
     """
 
-    email: EmailStr
+    email: NormalisedEmail
     full_name: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=8, max_length=128)
 
@@ -53,7 +71,7 @@ class UserLoginRequest(BaseModel):
         password: Raw password to verify against the stored hash.
     """
 
-    email: EmailStr
+    email: NormalisedEmail
     password: str = Field(min_length=1)
 
 
@@ -79,7 +97,7 @@ class UserUpdateRequest(BaseModel):
     """
 
     full_name: str | None = Field(default=None, min_length=1, max_length=255)
-    email: EmailStr | None = None
+    email: NormalisedEmail | None = None
 
     legal_name: str | None = Field(default=None, min_length=3, max_length=gst.MAX_LEGAL_NAME_LENGTH)
     trade_name: str | None = Field(default=None, max_length=gst.MAX_LEGAL_NAME_LENGTH)
@@ -124,7 +142,7 @@ class UserCreateRequest(BaseModel):
             this workspace the user represents. Must be null otherwise.
     """
 
-    email: EmailStr
+    email: NormalisedEmail
     full_name: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=8, max_length=128)
     role: UserRole = UserRole.ENGINEER
@@ -179,30 +197,39 @@ class TokenResponse(BaseModel):
     """Returned by the login and refresh endpoints.
 
     Attributes:
-        access_token: Short-lived JWT bearer token.
+        access_token: Short-lived JWT bearer token, held in the SPA's memory.
         token_type: Always ``"bearer"``.
         expires_in: Seconds until the access token expires.
-        refresh_token: Long-lived token for ``POST /auth/refresh``.
-        refresh_expires_in: Seconds until the refresh token expires.
+        refresh_token: Long-lived token for ``POST /auth/refresh``.  Null in
+            the default configuration, where it is delivered only as an
+            HttpOnly cookie and so is never readable by page scripts; set
+            ``REFRESH_TOKEN_IN_BODY=true`` for non-browser clients that need it
+            here (see :mod:`app.core.auth_cookies`).
+        refresh_expires_in: Seconds until the refresh token expires — the SPA
+            uses it to schedule a renewal, so it is returned either way.
     """
 
     access_token: str
     token_type: str = "bearer"
     expires_in: int
-    refresh_token: str
+    refresh_token: str | None = None
     refresh_expires_in: int
 
 
 class RefreshRequest(BaseModel):
-    """Payload for POST /api/v1/auth/refresh."""
+    """Optional payload for POST /api/v1/auth/refresh.
 
-    refresh_token: str = Field(min_length=1)
+    Browsers send nothing: the refresh token travels in the HttpOnly cookie.
+    The field remains for API clients running with ``REFRESH_TOKEN_IN_BODY``.
+    """
+
+    refresh_token: str | None = Field(default=None, min_length=1)
 
 
 class ForgotPasswordRequest(BaseModel):
     """Payload for POST /api/v1/auth/forgot-password."""
 
-    email: EmailStr
+    email: NormalisedEmail
 
 
 class ResetPasswordRequest(BaseModel):

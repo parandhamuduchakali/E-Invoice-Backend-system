@@ -44,6 +44,7 @@ class Permission(str, enum.Enum):
     SELLER_PROFILE_WRITE = "seller_profile:write"
     OCR_RUN = "ocr:run"
     USERS_MANAGE = "users:manage"
+    AUDIT_READ = "audit:read"
     DASHBOARD_VIEW = "dashboard:view"
 
 

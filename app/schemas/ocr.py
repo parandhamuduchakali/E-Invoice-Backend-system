@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -40,6 +42,175 @@ class OcrPageResponse(BaseModel):
     text: str
 
 
+class ExtractedLineItemResponse(BaseModel):
+    """One row of the invoice's item table as read off the page.
+
+    Attributes:
+        description: Item description (``PrdDesc``).
+        hsn_code: HSN / SAC code when the table has that column.
+        quantity: Units billed.
+        unit: Unit quantity code (``NOS``, ``KGS`` …) when present.
+        unit_price: Price per unit.
+        discount: Row-level discount.
+        gst_rate: GST percentage for the row.
+        amount: Row amount as printed on the document (the taxable value where
+            the table prints one).
+        confidence: Mean OCR confidence of the cells the row was built from.
+        warnings: Why the row should not be trusted as-is — arithmetic that
+            does not reconcile, an implausible GST rate. Empty means the row
+            is internally consistent.
+    """
+
+    description: str
+    hsn_code: str | None = None
+    quantity: float | None = None
+    unit: str | None = None
+    unit_price: float | None = None
+    discount: float | None = None
+    gst_rate: float | None = None
+    amount: float | None = None
+    confidence: float = 1.0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PartyDetailsResponse(BaseModel):
+    """One party named on the document, with everything read about them.
+
+    Attributes:
+        legal_name: Registered name as printed.
+        trade_name: Trading name where printed separately.
+        gstin: Checksum-valid GSTIN, or null.
+        address: Address lines joined with ", ".
+        place: City / town / village.
+        state: State name as printed.
+        state_code: 2-digit GST state code, derived from the GSTIN when the
+            document does not print one.
+        pincode: 6-digit postal code.
+    """
+
+    legal_name: str | None = None
+    trade_name: str | None = None
+    gstin: str | None = None
+    address: str | None = None
+    place: str | None = None
+    state: str | None = None
+    state_code: str | None = None
+    pincode: str | None = None
+
+
+class DocumentDetailsResponse(BaseModel):
+    """The document's own identity and the transaction it describes.
+
+    Attributes:
+        document_type: ``INV`` / ``CRN`` / ``DBN`` where determinable.
+        document_type_label: The words the document used ("Tax Invoice").
+        document_number: The supplier's own document number, any format.
+        document_date: Issue date, ``YYYY-MM-DD``.
+        preceding_invoice_number: Original document a credit/debit note amends.
+        preceding_invoice_date: That document's date.
+        irn: 64-hex Invoice Reference Number.
+        ack_no: IRP acknowledgement number.
+        ack_date: IRP acknowledgement timestamp, as printed.
+        supply_type: ``B2B`` / ``B2C`` / ``SEZWP`` / ``EXPWP`` …
+        is_service: Whether the document says the supply is a service.
+        place_of_supply: Place of supply as printed.
+        place_of_supply_code: 2-digit state code for it.
+        reverse_charge: Whether reverse charge applies.
+        currency: Currency code where printed.
+    """
+
+    document_type: str | None = None
+    document_type_label: str | None = None
+    document_number: str | None = None
+    document_date: str | None = None
+    preceding_invoice_number: str | None = None
+    preceding_invoice_date: str | None = None
+    irn: str | None = None
+    ack_no: str | None = None
+    ack_date: str | None = None
+    supply_type: str | None = None
+    is_service: bool | None = None
+    place_of_supply: str | None = None
+    place_of_supply_code: str | None = None
+    reverse_charge: bool | None = None
+    currency: str | None = None
+
+
+class TaxTotalsResponse(BaseModel):
+    """Document-level money, as printed.
+
+    Attributes:
+        assessable_value: Total taxable value before GST.
+        igst_value: Total IGST.
+        cgst_value: Total CGST.
+        sgst_value: Total SGST / UTGST.
+        total_invoice_value: Final payable including tax.
+        round_off: Rounding adjustment where printed.
+    """
+
+    assessable_value: float | None = None
+    igst_value: float | None = None
+    cgst_value: float | None = None
+    sgst_value: float | None = None
+    total_invoice_value: float | None = None
+    round_off: float | None = None
+
+
+class FieldEvidenceResponse(BaseModel):
+    """Why a field holds the value it does.
+
+    Attributes:
+        field_name: Canonical name, e.g. ``supplier_gstin``.
+        value: The value as extracted.
+        matched_label: The document text that identified it, where a label did.
+        method: ``label`` / ``layout`` / ``pattern`` / ``fuzzy`` / ``derived`` /
+            ``context``.
+        confidence: 0-1, ordinal rather than calibrated — it ranks "read off an
+            explicit label" above "inferred from position", so a reviewer knows
+            where to look first. Not a probability.
+        section: ``supplier`` / ``recipient`` / ``shipping`` / ``dispatch`` /
+            ``document``.
+    """
+
+    field_name: str
+    value: Any = None
+    matched_label: str | None = None
+    method: str
+    confidence: float
+    section: str
+
+
+class StructuredInvoiceResponse(BaseModel):
+    """The e-invoice field set with every value attributed to its role.
+
+    The flat lists on :class:`ExtractedInvoiceFieldsResponse` say *what* is on
+    the page; this says *whose* it is — which GSTIN belongs to the supplier and
+    which to the buyer. Fields with no evidence are null rather than filled
+    from a plausible neighbour.
+
+    Attributes:
+        document: The document's identity and transaction type.
+        supplier: The issuing party.
+        recipient: The billed party ("Bill To").
+        shipping: The consignee ("Ship To"), when different from the recipient.
+        dispatch: The dispatch location, when different from the supplier.
+        totals: Document-level money.
+        warnings: Cross-field checks that did not hold — a GSTIN whose state
+            prefix contradicts the printed state code, tax that does not add up
+            to the total.
+        evidence: One entry per field that was filled.
+    """
+
+    document: DocumentDetailsResponse
+    supplier: PartyDetailsResponse
+    recipient: PartyDetailsResponse
+    shipping: PartyDetailsResponse
+    dispatch: PartyDetailsResponse
+    totals: TaxTotalsResponse
+    warnings: list[str] = []
+    evidence: list[FieldEvidenceResponse] = []
+
+
 class ExtractedInvoiceFieldsResponse(BaseModel):
     """Best-effort structured values found in the recognised text.
 
@@ -59,8 +230,15 @@ class ExtractedInvoiceFieldsResponse(BaseModel):
         state_codes: Valid GST state codes found after "State Code" labels.
         reverse_charge: Yes/No value after a reverse-charge label, if present.
         currency: Value after a "Currency" label (e.g. ``INR``).
+        line_items: Rows of the item table, recovered from the OCR box layout.
+            Empty when the engine returned no box positions (PDF text layer,
+            LlamaParse) or no item table was recognised.
         key_values: Every ``Label: value`` pair found (label lower-cased);
             values are lists because labels repeat (bill-to vs ship-to).
+        structured: The same document with every value attributed to its role,
+            plus per-field evidence and cross-field warnings. This is what the
+            invoice form should be built from; the flat lists above remain for
+            a reviewer scanning for anything the role assignment missed.
     """
 
     gstins: list[str]
@@ -77,7 +255,9 @@ class ExtractedInvoiceFieldsResponse(BaseModel):
     state_codes: list[str]
     reverse_charge: bool | None
     currency: str | None
+    line_items: list[ExtractedLineItemResponse] = Field(default_factory=list)
     key_values: dict[str, list[str]]
+    structured: StructuredInvoiceResponse
 
 
 class OcrDocumentResponse(BaseModel):

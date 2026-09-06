@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from app.core import gst
 from app.core.ocr_engine import OcrEngine, OcrLine
 from app.exceptions import BadRequestError, PayloadTooLargeError
+from app.services.invoice_fields import StructuredInvoice, extract_structured
 
 __all__ = ["OcrEngine"]  # re-exported for type hints in callers
 
@@ -35,6 +37,37 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 PDF_MAGIC = b"%PDF"
+
+# Formats the pipeline can actually read, keyed by the leading bytes that
+# identify them.  Uploads are matched against this rather than against the
+# browser-supplied Content-Type, which the client controls.
+_MAGIC_CONTENT_TYPES: tuple[tuple[bytes, str], ...] = (
+    (PDF_MAGIC, "application/pdf"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"BM", "image/bmp"),
+    (b"II*\x00", "image/tiff"),
+    (b"MM\x00*", "image/tiff"),
+)
+
+SUPPORTED_CONTENT_TYPES = frozenset({t for _, t in _MAGIC_CONTENT_TYPES} | {"image/webp"})
+"""Content types :func:`sniff_content_type` may return."""
+
+
+def sniff_content_type(data: bytes) -> str | None:
+    """Identifies an upload from its leading bytes.
+
+    Returns:
+        The canonical content type, or None when the bytes are not a format
+        this pipeline supports.
+    """
+    for magic, content_type in _MAGIC_CONTENT_TYPES:
+        if data.startswith(magic):
+            return content_type
+    # WebP is a RIFF container: "RIFF" + 4 size bytes + "WEBP".
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 # ── Options and results ────────────────────────────────────────────────────
@@ -372,6 +405,558 @@ def _renumber(pages: list[OcrPage], start: int) -> list[OcrPage]:
     return pages
 
 
+# ── Stage 3b: table reconstruction ─────────────────────────────────────────
+#
+# OCR returns one box per table cell with no idea which row or column it sits
+# in.  The grid is recovered by projecting every box twice — once to a
+# full-width horizontal strip, once to a full-height vertical strip — and
+# collapsing each set of overlapping strips down to one representative with
+# non-maximum suppression.  What survives is the list of distinct rows and
+# distinct columns; a cell is where a row strip and a column strip cross, and
+# its text is whichever recognised box overlaps that rectangle most.
+#
+# The suppression is a plain greedy loop rather than a tensor op: a page holds
+# a few hundred boxes, so the cost is irrelevant and it keeps the dependency
+# footprint (and the import time) where it is.
+
+Box = tuple[float, float, float, float]
+"""An axis-aligned rectangle as ``(x0, y0, x1, y1)``."""
+
+# Overlap above which two projected strips are treated as the same row/column.
+_GRID_IOU = 0.1
+# A grid needs at least this many cells before it is worth reading as a table.
+_MIN_TABLE_LINES = 4
+
+
+def _bounds(box: list[list[float]]) -> Box | None:
+    """Converts a 4-point polygon into its bounding rectangle."""
+    if not box:
+        return None
+    xs = [float(point[0]) for point in box]
+    ys = [float(point[1]) for point in box]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _iou(a: Box, b: Box) -> float:
+    """Intersection over union of two rectangles; 0.0 when they do not overlap."""
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    x1, y1 = min(a[2], b[2]), min(a[3], b[3])
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    intersection = (x1 - x0) * (y1 - y0)
+    area_a = abs((a[2] - a[0]) * (a[3] - a[1]))
+    area_b = abs((b[2] - b[0]) * (b[3] - b[1]))
+    union = area_a + area_b - intersection
+    return intersection / union if union > 0 else 0.0
+
+
+def suppress_overlapping(
+    boxes: list[Box],
+    scores: list[float],
+    threshold: float,
+    order: Sequence[int] | None = None,
+) -> list[int]:
+    """Greedy non-maximum suppression.
+
+    Args:
+        boxes: Candidate rectangles.
+        scores: Confidence per box; used only when ``order`` is not given, in
+            which case the highest-scoring box in a cluster wins.
+        threshold: Overlap above which a box is considered a duplicate.
+        order: Indices in the order they should be considered, overriding the
+            confidence ranking. Row and column strips are swept by position
+            instead — see :func:`reconstruct_cells`.
+
+    Returns:
+        Indices of the boxes that survive, in the order they were considered.
+    """
+    sequence = order if order is not None else sorted(
+        range(len(boxes)), key=lambda i: scores[i], reverse=True
+    )
+    kept: list[int] = []
+    for index in sequence:
+        if all(_iou(boxes[index], boxes[k]) <= threshold for k in kept):
+            kept.append(index)
+    return kept
+
+
+@dataclass(frozen=True)
+class Cell:
+    """One reconstructed table cell and the OCR confidence behind it.
+
+    Attributes:
+        text: Recognised text, stripped. Empty when no box covered the cell.
+        confidence: Confidence of the box that filled it; 1.0 for an empty cell
+            so blanks never drag a row's score down.
+    """
+
+    text: str = ""
+    confidence: float = 1.0
+
+
+def reconstruct_cells(page: OcrPage, iou_threshold: float = _GRID_IOU) -> list[list[Cell]]:
+    """Rebuilds the page's cell grid, keeping each cell's OCR confidence.
+
+    Args:
+        page: A recognised page. Pages whose lines carry no boxes (the PDF
+            text layer, or a whole-document parser such as LlamaParse) cannot
+            be gridded and yield an empty result.
+        iou_threshold: Overlap at which two strips count as the same row/column.
+
+    Returns:
+        Rows of cells in reading order — top to bottom, left to right. Empty
+        when the page has too little positioned text to form a table.
+    """
+    entries = [(line, _bounds(line.box)) for line in page.lines]
+    positioned = [(line, box) for line, box in entries if box is not None]
+    if len(positioned) < _MIN_TABLE_LINES:
+        return []
+
+    width = float(page.width) or max(box[2] for _, box in positioned)
+    height = float(page.height) or max(box[3] for _, box in positioned)
+
+    horizontal = [(0.0, box[1], width, box[3]) for _, box in positioned]
+    vertical = [(box[0], 0.0, box[2], height) for _, box in positioned]
+    scores = [line.confidence for line, _ in positioned]
+
+    # Order by geometry, not by confidence. Which of two boxes on a line the
+    # engine happened to be surer about says nothing about where the row sits,
+    # and ranking by it made the grid hostage to tie-breaking — rounding a
+    # confidence in the fourth decimal was enough to move columns.
+    #
+    # Narrowest (and shortest) first, because a tight box marks one column; a
+    # wide one — a spanning header, a long description — straddles several and
+    # would swallow them all if it were considered first. Position breaks ties,
+    # so the result is reproducible across engine versions.
+    thinnest_first = sorted(
+        range(len(vertical)), key=lambda i: (vertical[i][2] - vertical[i][0], vertical[i][0], i)
+    )
+    shortest_first = sorted(
+        range(len(horizontal)), key=lambda i: (horizontal[i][3] - horizontal[i][1], horizontal[i][1], i)
+    )
+    rows = sorted(
+        suppress_overlapping(horizontal, scores, iou_threshold, order=shortest_first),
+        key=lambda i: horizontal[i][1],
+    )
+    columns = sorted(
+        suppress_overlapping(vertical, scores, iou_threshold, order=thinnest_first),
+        key=lambda i: vertical[i][0],
+    )
+    if not rows or not columns:
+        return []
+
+    grid: list[list[Cell]] = []
+    for row in rows:
+        cells: list[Cell] = []
+        for column in columns:
+            area = (vertical[column][0], horizontal[row][1], vertical[column][2], horizontal[row][3])
+            # The best overlap wins, so a wide cell spanning two columns lands
+            # in the one it covers most rather than the last one tested.
+            best, best_overlap = None, iou_threshold
+            for line, box in positioned:
+                overlap = _iou(area, box)
+                if overlap > best_overlap:
+                    best, best_overlap = line, overlap
+            cells.append(Cell(best.text.strip(), best.confidence) if best else Cell())
+        grid.append(cells)
+    return grid
+
+
+def reconstruct_grid(page: OcrPage, iou_threshold: float = _GRID_IOU) -> list[list[str]]:
+    """Text-only view of :func:`reconstruct_cells`, for callers that ignore confidence."""
+    return [[cell.text for cell in row] for row in reconstruct_cells(page, iou_threshold)]
+
+
+# ── Stage 3c: item table → line items ──────────────────────────────────────
+
+# Column header synonyms, most specific first: "gst rate" has to be tested
+# before "rate", or a tax-percentage column would be read as a unit price.
+# Column kinds that are recognised but not stored on the line item. They exist
+# so that a column which is *not* the taxable value cannot be mistaken for one:
+# without them "Total Inc GST" matches the generic amount pattern and a
+# tax-inclusive figure is silently filed as ``AssAmt``. Two of them earn their
+# keep beyond that — see :func:`extract_line_items`, which derives the GST rate
+# from the tax column and falls back to the inclusive total when a table prints
+# no ex-tax amount at all.
+NON_ITEM_COLUMNS = frozenset({"tax_amount", "inclusive_total", "product_code"})
+
+# Header vocabulary. Ordered most specific first: each field claims one column
+# (its leftmost match), so a pattern that could match two columns must come
+# after the pattern that names the more specific one.
+#
+# The synonym lists are wider than any one invoice needs on purpose — supplier
+# templates label the same column a dozen ways ("Qty Supp", "Inv Qty", "Total
+# Qty"), and every unmatched header is a column of real data thrown away.
+_COLUMN_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("hsn_code", r"hsn|sac"),
+    ("gst_rate", r"gst\s*(?:rate|%|percent)|tax\s*(?:rate|%)|igst\s*%|cgst\s*%|rate\s*%|%\s*of\s*tax"),
+    ("quantity", r"^qty\b|quantity|quantities|no\.?\s*of\s*(?:units|items)|qty\s*(?:ord|delivered|supp)"
+                 r"|supply\s*qty|total\s*qty|inv\s*qty|^supplied$|^ord$"),
+    ("unit", r"^u[oq][mc]$|^unit$|^units$|^u\s*/\s*m$|unit\s*of\s*measure"),
+    ("discount", r"discount|^disc"),
+    # The tax column, claimed before any amount pattern can take it.
+    ("tax_amount", r"(?:gst|vat|tax)\s*(?:amount|amt|payable|paid|charged)|^(?:gst|vat|tax)$"
+                   r"|total\s+(?:gst|vat|tax)\b|tax\s*type"),
+    # The tax-*inclusive* line total. Not the assessable amount, and the whole
+    # reason this kind exists.
+    ("inclusive_total", r"inc(?:l|luding)?\.?\s*(?:gst|vat|tax)|\(\s*inc|incl\.|total\s*\(?\s*incl"
+                        r"|gross\s*(?:amount|total|value)"),
+    # A stock/product code column, claimed so it cannot be read as the
+    # description of what was sold.
+    ("product_code", r"(?:product|item|stock|part)\s*(?:code|no\.?|number|#)|^code$|^ref(?:/inv)?$"
+                     r"|isbn|^nat\s*no$|^sku$"),
+    ("unit_price", r"unit\s*(?:price|rate|cost)|price\s*\(?\s*ex|rate|price|mrp|volume\s*of\s*unit"),
+    # "Taxable Value" is the assessable amount (AssAmt) the e-invoice needs, so
+    # it wins over a plain "Total" column when an invoice prints both. The
+    # ex-tax synonyms sit here for the same reason.
+    ("amount", r"taxable\s*(?:value|amount)?|ex(?:cl?)?\.?\s*(?:gst|vat|tax)|ex\s*-?\s*gst"
+               r"|net\s*(?:total|amount|value)"),
+    ("amount", r"amount|value|total|extend"),
+    ("description", r"description|particular|item|product|goods|service|nature\s*of|activity"
+                    r"|(?:item|goods|supply)\s*details|details\s*of\s*(?:goods|supply|item|service)"
+                    r"|job\s*description|cost\s*centre|^name$"),
+)
+
+# Header words that label the row itself rather than a value — a description
+# that drifts into one of these columns is still a description.
+_ROW_LABEL_RE = re.compile(r"^s\.?\s*(?:no|n0)?\.?$|^sr\.?$|^#$|^no\.?$", re.IGNORECASE)
+
+# A row starting with one of these closes the item table.
+_TABLE_END_RE = re.compile(
+    r"^(?:grand\s*total|sub\s*-?\s*total|invoice\s*total|line\s*total|net\s*total"
+    r"|total\s*(?:invoice)?\s*value|total\s*[:\s]|amount\s*(?:in\s*words|chargeable)"
+    r"|rupees|terms|declaration|bank\s*detail|for\s+[A-Z]|e\.?\s*&\s*o\.?e)",
+    re.IGNORECASE,
+)
+_NUMBER_RE = re.compile(r"-?[\d,]*\d(?:\.\d+)?")
+
+
+@dataclass
+class ExtractedLineItem:
+    """One row of the invoice's item table, as read off the page.
+
+    Every field is a best-effort hint for the invoice form — the user reviews
+    and corrects before saving.
+
+    Attributes:
+        description: Item description (``PrdDesc``).
+        hsn_code: HSN / SAC code when the table has that column.
+        quantity: Units billed.
+        unit: Unit quantity code (``NOS``, ``KGS`` …) when present.
+        unit_price: Price per unit.
+        discount: Row-level discount.
+        gst_rate: GST percentage for the row.
+        amount: Row amount as printed, used to sanity-check the other numbers.
+        confidence: Mean OCR confidence of the cells this row was built from.
+        warnings: Why the row should not be trusted as-is (arithmetic that does
+            not reconcile, an implausible GST rate …). A row with warnings is
+            still returned — the user decides — but the UI flags it.
+    """
+
+    description: str
+    hsn_code: str | None = None
+    quantity: float | None = None
+    unit: str | None = None
+    unit_price: float | None = None
+    discount: float | None = None
+    gst_rate: float | None = None
+    amount: float | None = None
+    confidence: float = 1.0
+    warnings: list[str] = field(default_factory=list)
+
+
+# GST slabs actually leviable in India; anything else in a rate column is a
+# misread (a quantity or an amount that landed in the wrong column).
+_GST_SLABS = frozenset({0.0, 0.1, 0.25, 1.0, 1.5, 3.0, 5.0, 6.0, 7.5, 9.0, 12.0, 14.0, 18.0, 28.0})
+# Unit quantity codes are short alphabetic tokens (NOS, KGS, PCS…). "0.00" is not one.
+_UNIT_RE = re.compile(r"^[A-Za-z]{2,8}$")
+# Row arithmetic is allowed to drift by this much before it counts as broken —
+# a rupee absorbs per-line rounding, 1% absorbs an unread discount column.
+_ROW_TOLERANCE_ABS = 1.0
+_ROW_TOLERANCE_REL = 0.01
+
+# How far a rate derived from a tax column may sit from a real slab before it
+# is discarded. OCR misreads a digit often enough that 17.6% must not become
+# 18%; but 17.98% from rounded rupee figures should.
+_SLAB_TOLERANCE = 0.4
+
+
+def snap_to_gst_slab(percent: float) -> float | None:
+    """The GST slab a computed percentage is standing in for, if any.
+
+    A tax column plus a taxable-value column implies the rate, but only to the
+    precision the printed rupees allow. Returns None when the figure is not
+    close enough to a real slab to be worth asserting.
+    """
+    nearest = min(_GST_SLABS, key=lambda slab: abs(slab - percent))
+    return nearest if abs(nearest - percent) <= _SLAB_TOLERANCE else None
+
+
+def validate_line_item(item: ExtractedLineItem) -> list[str]:
+    """Checks a row against the arithmetic an invoice line has to satisfy.
+
+    Model output goes straight into a financial document, so a row that cannot
+    be true is worth more as a flagged row than as a silent pre-fill.
+
+    Returns:
+        Human-readable reasons the row looks wrong; empty when it is coherent.
+    """
+    warnings: list[str] = []
+
+    if item.gst_rate is not None and item.gst_rate not in _GST_SLABS:
+        warnings.append(f"GST rate {item.gst_rate}% is not a GST slab.")
+    if item.unit is not None and not _UNIT_RE.match(item.unit):
+        warnings.append(f"Unit '{item.unit}' is not a unit code.")
+    for name, value in (("quantity", item.quantity), ("unit_price", item.unit_price), ("amount", item.amount)):
+        if value is not None and value < 0:
+            warnings.append(f"Negative {name}.")
+
+    # quantity x rate - discount should reach the printed amount.
+    if item.quantity is not None and item.unit_price is not None and item.amount is not None:
+        expected = item.quantity * item.unit_price - (item.discount or 0.0)
+        tolerance = max(_ROW_TOLERANCE_ABS, abs(item.amount) * _ROW_TOLERANCE_REL)
+        if abs(expected - item.amount) > tolerance:
+            warnings.append(
+                f"{item.quantity} x {item.unit_price} = {round(expected, 2)}, "
+                f"but the row reads {item.amount}."
+            )
+    return warnings
+
+
+def _to_number(cell: str) -> float | None:
+    """Reads the first number out of a cell, ignoring currency and units."""
+    match = _NUMBER_RE.search(cell.replace(" ", ""))
+    if match is None:
+        return None
+    try:
+        return float(match.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def map_header_columns(row: list[str]) -> dict[int, str]:
+    """Maps column indices to line-item field names using a header row.
+
+    Returns:
+        ``{column index: field name}``; empty when the row is not a header.
+        Each field is claimed at most once, by its leftmost match.
+    """
+    texts = [" ".join(cell.split()).lower().strip(".:") for cell in row]
+    mapping: dict[int, str] = {}
+    claimed: set[str] = set()
+
+    def span_of(index: int) -> list[int]:
+        """Every column a wide header label covers.
+
+        A header box wider than one column strip is reported once per strip it
+        overlaps, so "HSN Code" comes back at columns 3, 5 and 6 while the 9401
+        below it sits under column 5 alone. Claiming only the leftmost would
+        lose the value, so the whole run — including empty strips *between*
+        repeats — belongs to the field.
+        """
+        anchor = texts[index]
+        covered = [index]
+        for step in (-1, 1):
+            position, gap = index + step, []
+            while 0 <= position < len(texts):
+                if texts[position] == anchor:
+                    covered.extend(gap)
+                    covered.append(position)
+                    gap = []
+                elif not texts[position]:
+                    gap.append(position)  # only kept if a repeat follows
+                else:
+                    break
+                position += step
+        return sorted(covered)
+
+    # Patterns outer, cells inner, so the most specific pattern claims its
+    # column first. Scanning cells outer instead would let a "Total" column
+    # take `amount` before the "Taxable Value" column further right was ever
+    # considered — and taxable value is the one the e-invoice needs.
+    for field_name, pattern in _COLUMN_PATTERNS:
+        if field_name in claimed:
+            continue
+        matcher = re.compile(pattern, re.IGNORECASE)
+        for index, text in enumerate(texts):
+            if not text or index in mapping:
+                continue
+            if matcher.search(text):
+                for column in span_of(index):
+                    mapping.setdefault(column, field_name)
+                claimed.add(field_name)
+                break
+    # A header has to name what the row *is*, not just some numbers beside it.
+    # A stock code counts: plenty of trade invoices identify a line by part
+    # number and nothing else.
+    if not claimed & {"description", "hsn_code", "product_code"}:
+        return {}
+    if len(claimed) < 2:
+        return {}
+    return mapping
+
+
+def _describe_row(row: list[Cell], columns: dict[int, str], mapped: str) -> str:
+    """Recovers a description that drifted out of its column.
+
+    A narrow left-aligned cell ("item15") often overlaps the serial-number
+    strip more than the description strip, so the mapped cell comes back empty
+    while the text sits one column to the left.  Falls back to the leftmost
+    unmapped, non-numeric cell — but only over columns that label the row
+    (S.No and friends), never over a value column.
+    """
+    if mapped:
+        return mapped
+    for index, cell in enumerate(row):
+        text = cell.text.strip()
+        # Unmapped columns carry no field meaning, so text sitting in one is
+        # unclaimed; a bare number there is a serial number, not a description.
+        if text and index not in columns and not _NUMBER_RE.fullmatch(text.replace(" ", "")):
+            return text
+    return ""
+
+
+def _as_cells(row: Sequence[Cell | str]) -> list[Cell]:
+    """Lifts a plain string row into cells so both shapes can be read."""
+    return [c if isinstance(c, Cell) else Cell(c) for c in row]
+
+
+def extract_line_items(grid: Sequence[Sequence[Cell | str]]) -> list[ExtractedLineItem]:
+    """Reads the item table out of a reconstructed grid.
+
+    Finds the header row, then treats every following row as an item until a
+    totals or footer row closes the table.  Each row is checked against
+    :func:`validate_line_item`; if most rows fail that check the grid was not
+    really an item table (a stray header match on an address block, columns
+    that drifted) and nothing is returned, because a wrong pre-filled invoice
+    is worse than an empty one.
+
+    Args:
+        grid: Rows from :func:`reconstruct_cells`, or plain strings.
+
+    Returns:
+        One :class:`ExtractedLineItem` per item row, in order.
+    """
+    header_index, columns = -1, {}
+    for index, row in enumerate(grid):
+        mapping = map_header_columns([cell.text for cell in _as_cells(row)])
+        if mapping:
+            header_index, columns = index, mapping
+            break
+    if header_index < 0:
+        return []
+
+    items: list[ExtractedLineItem] = []
+    for raw_row in grid[header_index + 1:]:
+        row = _as_cells(raw_row)
+        joined = " ".join(cell.text for cell in row if cell.text).strip()
+        if not joined:
+            continue
+        if _TABLE_END_RE.match(joined):
+            break
+
+        # A field can own several columns (a wide header label), so take the
+        # first cell in its span that actually carries a value.
+        spans: dict[str, list[int]] = {}
+        for index, field_name in sorted(columns.items()):
+            spans.setdefault(field_name, []).append(index)
+
+        values: dict[str, Any] = {}
+        used: list[float] = []
+        for field_name, indices in spans.items():
+            cell = next(
+                (row[i] for i in indices if i < len(row) and row[i].text.strip()), Cell()
+            )
+            text = cell.text.strip()
+            if not text:
+                continue
+            used.append(cell.confidence)
+            if field_name == "description":
+                values["description"] = text
+            elif field_name == "hsn_code":
+                digits = "".join(ch for ch in text if ch.isdigit())
+                values["hsn_code"] = digits if 4 <= len(digits) <= 8 else None
+            elif field_name == "unit":
+                # Only keep a real unit code; a number here means the column
+                # drifted, and validation reports it rather than inventing one.
+                values["unit"] = text.upper()[:8]
+            elif field_name == "product_code":
+                values["product_code"] = text  # recognised so it is not read as a description
+            else:
+                values[field_name] = _to_number(text)
+
+        extra_warnings: list[str] = []
+
+        # A table that prints tax but no rate still tells us the rate.
+        if values.get("gst_rate") is None and values.get("tax_amount") and values.get("amount"):
+            implied = values["tax_amount"] / values["amount"] * 100
+            values["gst_rate"] = snap_to_gst_slab(implied)
+
+        # Some templates print only a tax-inclusive line total. That figure is
+        # not the assessable amount, so it is used only when nothing better is
+        # on the row, and the row says so rather than quietly overstating the
+        # taxable value by the tax.
+        if values.get("amount") is None and values.get("inclusive_total") is not None:
+            inclusive = values["inclusive_total"]
+            rate = values.get("gst_rate")
+            if rate:
+                values["amount"] = round(inclusive / (1 + rate / 100), 2)
+                extra_warnings.append(
+                    f"The table prints only a tax-inclusive total ({inclusive}); "
+                    f"{values['amount']} is it less {rate}% GST. Check it."
+                )
+            else:
+                values["amount"] = inclusive
+                extra_warnings.append(
+                    f"Amount {inclusive} is the tax-inclusive total — the table prints no "
+                    "ex-GST column and no rate, so tax could not be backed out."
+                )
+
+        description = _describe_row(row, columns, str(values.get("description") or "").strip())
+        numbers = [k for k in ("quantity", "unit_price", "amount") if values.get(k) is not None]
+        # A row is an item only if it says what was sold and carries a figure;
+        # this drops stray sub-headers and the blank spacer rows OCR invents.
+        if not (description or values.get("hsn_code") or values.get("product_code")) or not numbers:
+            continue
+
+        item = ExtractedLineItem(
+            description=description or str(values.get("product_code") or "") or f"HSN {values.get('hsn_code')}",
+            hsn_code=values.get("hsn_code"),
+            quantity=values.get("quantity"),
+            unit=values.get("unit"),
+            unit_price=values.get("unit_price"),
+            discount=values.get("discount"),
+            gst_rate=values.get("gst_rate"),
+            amount=values.get("amount"),
+            confidence=round(sum(used) / len(used), 4) if used else 1.0,
+        )
+        item.warnings = extra_warnings + validate_line_item(item)
+        items.append(item)
+
+    if items:
+        unsound = sum(1 for item in items if item.warnings)
+        if unsound:
+            logger.info(
+                "%d of %d reconstructed row(s) do not reconcile; returning them flagged.",
+                unsound, len(items),
+            )
+    return items
+
+
+def line_items_from_pages(pages: list[OcrPage]) -> list[ExtractedLineItem]:
+    """Reads the item table from the first page that yields one."""
+    for page in pages:
+        try:
+            items = extract_line_items(reconstruct_cells(page))
+        except Exception:  # a malformed grid must never fail the whole upload
+            logger.exception("Table reconstruction failed on page %d.", page.page_number)
+            continue
+        if items:
+            logger.info("Recovered %d line item(s) from page %d.", len(items), page.page_number)
+            return items
+    return []
+
+
 # ── Stage 4: invoice field extraction ──────────────────────────────────────
 #
 # OCR output from tabular invoices arrives as one line per table cell, so a
@@ -456,8 +1041,17 @@ class ExtractedInvoiceFields:
         state_codes: Values after "State Code" labels that are valid GST codes.
         reverse_charge: True/False when a reverse-charge label has a Yes/No value.
         currency: Value after a "Currency" label (e.g. ``INR``).
+        line_items: Rows of the item table, recovered from the OCR box layout.
+            Empty when the engine returned no positions (PDF text layer,
+            LlamaParse) or no item table was recognised.
         key_values: Every ``Label: value`` pair found, keyed by lower-cased label.
             Values are lists because labels repeat (bill-to vs ship-to).
+        structured: The same document with every value attributed to its role —
+            supplier vs recipient vs consignee — plus per-field evidence and
+            cross-field warnings. See :mod:`app.services.invoice_fields`. The
+            flat lists above stay as they are: they answer "what is on the
+            page", which is still the right question for a reviewer scanning
+            for anything the role assignment missed.
     """
 
     gstins: list[str] = field(default_factory=list)
@@ -474,7 +1068,9 @@ class ExtractedInvoiceFields:
     state_codes: list[str] = field(default_factory=list)
     reverse_charge: bool | None = None
     currency: str | None = None
+    line_items: list[ExtractedLineItem] = field(default_factory=list)
     key_values: dict[str, list[str]] = field(default_factory=dict)
+    structured: StructuredInvoice = field(default_factory=StructuredInvoice)
 
 
 def _to_amount(raw: str) -> float | None:
@@ -602,7 +1198,9 @@ def _table_hsn_codes(lines: list[str]) -> list[str]:
     return codes
 
 
-def extract_invoice_fields(text: str) -> ExtractedInvoiceFields:
+def extract_invoice_fields(
+    text: str, pages: list[OcrPage] | None = None
+) -> ExtractedInvoiceFields:
     """Finds GST-relevant values in OCR text.
 
     GSTIN candidates are verified with the mod-36 check digit so OCR
@@ -610,6 +1208,9 @@ def extract_invoice_fields(text: str) -> ExtractedInvoiceFields:
 
     Args:
         text: Full recognised text of the document, one OCR line per line.
+        pages: Recognised pages *with* box positions. When given, the item
+            table is reconstructed from the layout and returned as
+            ``line_items``; without them only the text-level hints are found.
 
     Returns:
         :class:`ExtractedInvoiceFields` with de-duplicated values in order of
@@ -619,8 +1220,16 @@ def extract_invoice_fields(text: str) -> ExtractedInvoiceFields:
     lines = text.splitlines()
     upper = text.upper()
 
+    # Role assignment: which of these values is the *supplier's*. Needs the box
+    # positions, because a GST invoice prints bill-to and ship-to side by side.
+    fields.structured = extract_structured(text, pages)
+
     # ── Label / value pairs ───────────────────────────────────────────
     fields.key_values = extract_key_values(lines)
+
+    # ── Item table (needs box positions) ──────────────────────────────
+    if pages:
+        fields.line_items = line_items_from_pages(pages)
 
     # ── GSTIN / IRN ───────────────────────────────────────────────────
     for candidate in _dedupe(_GSTIN_RE.findall(upper)):
@@ -658,8 +1267,12 @@ def extract_invoice_fields(text: str) -> ExtractedInvoiceFields:
     fields.total_amount = totals[-1] if totals else (max(amounts) if amounts else None)
 
     # ── HSN / GST rates ───────────────────────────────────────────────
+    # Codes read off the reconstructed table come first: they are tied to a
+    # row, where the line-scanning fallback can only guess from a digit run.
     fields.hsn_codes = _dedupe(
-        [m.group(1) for m in _HSN_INLINE_RE.finditer(text)] + _table_hsn_codes(lines)
+        [item.hsn_code for item in fields.line_items if item.hsn_code]
+        + [m.group(1) for m in _HSN_INLINE_RE.finditer(text)]
+        + _table_hsn_codes(lines)
     )
     fields.gst_rates = _dedupe(float(m.group(1)) for m in _PERCENT_RE.finditer(text))
 

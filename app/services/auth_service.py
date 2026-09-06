@@ -31,6 +31,10 @@ from app.schemas.user import TokenResponse, UserRegisterRequest, UserResponse
 
 logger = logging.getLogger(__name__)
 
+# Verified instead of a real hash when the email is unknown, so a failed login
+# costs the same whether or not the account exists. Computed once at import.
+_DUMMY_PASSWORD_HASH = hash_password("password-that-is-never-valid")
+
 
 async def register_user(
     db: AsyncSession,
@@ -107,8 +111,14 @@ async def login_user(
         logger.exception("Database error during login for '%s'.", email)
         raise
 
-    # Use a constant-time comparison to avoid timing-based user enumeration.
-    if user is None or not verify_password(password, user.hashed_password):
+    # Always run one bcrypt verification, even when the address is unknown:
+    # short-circuiting on ``user is None`` would return in microseconds while a
+    # real address costs tens of milliseconds, which is a reliable oracle for
+    # enumerating registered users.
+    hashed = user.hashed_password if user is not None else _DUMMY_PASSWORD_HASH
+    password_ok = verify_password(password, hashed)
+
+    if user is None or not password_ok:
         logger.warning("Failed login attempt for email '%s'.", email)
         raise AuthenticationError("Invalid email address or password.")
 
@@ -117,10 +127,20 @@ async def login_user(
         raise AuthenticationError("This account has been deactivated.")
 
     logger.info("User id=%d logged in successfully.", user.id)
-    return _issue_tokens(user)
+    return issue_tokens(user)
 
 
-def _issue_tokens(user: User) -> TokenResponse:
+async def load_user(db: AsyncSession, email: str) -> User | None:
+    """The account for ``email``, or None when there is none.
+
+    Used after a successful login to attribute the audit event to a real user
+    row; the login path itself works from the same lookup, so this is a cheap
+    identity-map hit rather than a second round trip.
+    """
+    return (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+
+
+def issue_tokens(user: User) -> TokenResponse:
     # ``ver`` ties the tokens to the user's current token_version; a password
     # reset bumps it, which revokes every token issued before.
     claims = {"ver": user.token_version or 0}
@@ -151,4 +171,4 @@ async def refresh_tokens(db: AsyncSession, refresh_token: str) -> TokenResponse:
     if payload.get("ver", 0) != (user.token_version or 0):
         raise InvalidTokenError("Session was revoked by a password reset. Please sign in again.")
     logger.info("User id=%d refreshed their session.", user.id)
-    return _issue_tokens(user)
+    return issue_tokens(user)

@@ -10,6 +10,7 @@ Pure functions only — no database access.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 from app.core import gst
@@ -71,6 +72,15 @@ def _unit_for(item: LineItem) -> str:
     if item.unit:
         return item.unit
     return "OTH" if item.is_service else "NOS"
+
+
+def _num(value: Decimal | float | None) -> float | None:
+    """Renders an exact amount as a JSON number.
+
+    Amounts are :class:`~decimal.Decimal` in the database, but the IRP schema
+    expects numbers, and Pydantic would serialise a Decimal as a string.
+    """
+    return None if value is None else float(value)
 
 
 def _prune(block: dict[str, Any]) -> dict[str, Any]:
@@ -223,17 +233,17 @@ def build_einvoice_payload(invoice: Invoice, seller: User, client: Client) -> di
             "PrdDesc": item.description,
             "IsServc": gst.yes_no(item.is_service),
             "HsnCd": item.hsn_code,
-            "Qty": item.quantity,
+            "Qty": _num(item.quantity),
             "Unit": _unit_for(item),
-            "UnitPrice": item.unit_price,
-            "TotAmt": item.amount,
-            "Discount": item.discount,
-            "AssAmt": item.taxable_value,
+            "UnitPrice": _num(item.unit_price),
+            "TotAmt": _num(item.amount),
+            "Discount": _num(item.discount),
+            "AssAmt": _num(item.taxable_value),
             "GstRt": item.gst_rate if item.gst_rate is not None else invoice.tax_rate,
-            "IgstAmt": item.igst_amount,
-            "CgstAmt": item.cgst_amount,
-            "SgstAmt": item.sgst_amount,
-            "TotItemVal": item.total_amount,
+            "IgstAmt": _num(item.igst_amount),
+            "CgstAmt": _num(item.cgst_amount),
+            "SgstAmt": _num(item.sgst_amount),
+            "TotItemVal": _num(item.total_amount),
         })
         for index, item in enumerate(invoice.line_items, start=1)
     ]
@@ -255,12 +265,12 @@ def build_einvoice_payload(invoice: Invoice, seller: User, client: Client) -> di
         "BuyerDtls": buyer_block,
         "ItemList": items,
         "ValDtls": {
-            "AssVal": round(sum(i.taxable_value for i in invoice.line_items), 2),
-            "CgstVal": invoice.cgst_amount,
-            "SgstVal": invoice.sgst_amount,
-            "IgstVal": invoice.igst_amount,
-            "Discount": invoice.discount,
-            "TotInvVal": invoice.total,
+            "AssVal": _num(sum((i.taxable_value for i in invoice.line_items), Decimal("0.00"))),
+            "CgstVal": _num(invoice.cgst_amount),
+            "SgstVal": _num(invoice.sgst_amount),
+            "IgstVal": _num(invoice.igst_amount),
+            "Discount": _num(invoice.discount),
+            "TotInvVal": _num(invoice.total),
         },
     }
 

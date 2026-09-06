@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core import gst
@@ -160,3 +162,38 @@ class GstStateCodeResponse(BaseModel):
 
     code: str
     name: str
+
+
+class IrnCancelRequest(BaseModel):
+    """Payload for POST /api/v1/invoices/{id}/einvoice/cancel.
+
+    Attributes:
+        reason_code: The portal's cancellation reason — ``1`` duplicate,
+            ``2`` data entry mistake, ``3`` order cancelled, ``4`` others.
+        remarks: Free text the portal stores with the cancellation. Required,
+            because "cancelled, reason: others" answers nothing six months later
+            when someone is reconciling the return.
+    """
+
+    reason_code: Literal["1", "2", "3", "4"]
+    remarks: str = Field(min_length=3, max_length=100)
+
+
+class IrpStatusResponse(BaseModel):
+    """What ``GET /api/v1/invoices/irp/status`` reports about this deployment.
+
+    Attributes:
+        backend: ``nic`` or ``mock``.
+        live: True when submissions reach the government portal.
+        base_url: The portal root in use (empty for the mock).
+        gstin: The GSTIN the credentials act for (empty for the mock).
+        cancel_window_hours: How long after registration an IRN may be cancelled.
+        cancel_reasons: Reason code to label, for the cancellation form.
+    """
+
+    backend: str
+    live: bool
+    base_url: str
+    gstin: str
+    cancel_window_hours: int
+    cancel_reasons: dict[str, str]

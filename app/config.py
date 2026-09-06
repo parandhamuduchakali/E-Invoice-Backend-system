@@ -9,8 +9,14 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# The secret shipped in this repository. Usable for local development only —
+# it is public, so signing production JWTs with it is the same as not signing
+# them at all. Rejected outside ``ENVIRONMENT=development`` (see
+# :meth:`Settings.reject_default_secret_outside_development`).
+DEV_SECRET_KEY = "dev-only-secret-key-replace-in-production-please"
 
 
 class Settings(BaseSettings):
@@ -25,12 +31,26 @@ class Settings(BaseSettings):
         algorithm: JWT signing algorithm.
         access_token_expire_minutes: Lifetime of access tokens in minutes.
         refresh_token_expire_days: Lifetime of refresh tokens in days.
+        refresh_cookie_enabled: Deliver refresh tokens as an HttpOnly cookie.
+        refresh_cookie_name: Name of that cookie.
+        refresh_cookie_path: Path the cookie is scoped to.
+        refresh_cookie_samesite: SameSite policy (``none`` requires HTTPS).
+        refresh_cookie_secure: Force the Secure flag (None = on outside development).
+        refresh_token_in_body: Also return the refresh token in the JSON body.
         login_rate_limit_attempts: Failed/total login attempts allowed per window.
         login_rate_limit_window_seconds: Sliding window for the login limiter.
         password_reset_token_expire_minutes: Lifetime of forgot-password links.
         frontend_url: Origin the reset link points at (empty = caller's Origin).
         email_backend: ``console`` logs emails; ``smtp`` sends via SMTP_*.
         upload_dir: Folder where OCR uploads are stored (per-workspace subfolders).
+        irp_backend: ``mock`` (in-process simulator) or ``nic`` (the real portal).
+        irp_base_url: Portal root; the NIC sandbox by default.
+        irp_client_id / irp_client_secret: GSP or API credentials.
+        irp_username / irp_password: Portal API user for the taxpayer.
+        irp_gstin: The GSTIN those credentials act for.
+        irp_public_key_path: NIC public key or certificate used to encrypt the login.
+        irp_timeout_seconds: Per-request timeout when talking to the portal.
+        irp_max_attempts: Tries for a retryable portal failure.
         database_url: SQLAlchemy async connection string.
         allowed_origins: Raw comma-separated CORS origin list.
         allowed_hosts: Raw comma-separated Host header allow-list (production).
@@ -69,14 +89,42 @@ class Settings(BaseSettings):
     # When False, POST /auth/register only works for the very first account
     # (the admin); every other user must be created by a manager/admin.
     allow_self_registration: bool = True
-    secret_key: str = "dev-only-secret-key-replace-in-production-please"
+    secret_key: str = DEV_SECRET_KEY
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     # Long-lived refresh tokens let the UI renew access tokens silently.
     refresh_token_expire_days: int = 7
+    # Refresh tokens are delivered to browsers as an HttpOnly cookie, never in
+    # the JSON body: a token JavaScript can read is a token an injected script
+    # can steal, and a seven-day refresh token is account takeover rather than
+    # a thirty-minute nuisance. The access token stays in the body and lives
+    # only in the SPA's memory.
+    refresh_cookie_enabled: bool = True
+    refresh_cookie_name: str = "einvoice_refresh"
+    # Scoped to the auth routes: no other endpoint has any use for it, so it is
+    # not attached to (or exposed by) the rest of the API surface.
+    refresh_cookie_path: str = "/api/v1/auth"
+    # "lax" is right whenever the SPA and API share a site (the Vite proxy, the
+    # bundled FRONTEND_DIST deployment, or a shared parent domain) and blocks
+    # cross-site use of the cookie outright. A frontend on a genuinely
+    # different site needs "none", which requires secure=true.
+    refresh_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    # Empty = "secure outside development", which is what you want; set it
+    # explicitly only for an unusual deployment (e.g. staging over plain HTTP).
+    refresh_cookie_secure: bool | None = None
+    # Also return the refresh token in the login/refresh JSON body. Off by
+    # default — turn it on only for non-browser API clients that cannot keep a
+    # cookie jar, and understand that a browser SPA doing this undoes the point
+    # of the cookie.
+    refresh_token_in_body: bool = False
     # Login brute-force protection: attempts per (client IP, email) inside the window.
     login_rate_limit_attempts: int = 10
     login_rate_limit_window_seconds: int = 900
+    # Whether X-Forwarded-For may be believed when identifying the caller.
+    # Only turn this on when a reverse proxy you control sets the header and
+    # strips any value the client sent: otherwise anyone can rotate the header
+    # per request and walk straight past the rate limiters.
+    trust_proxy_headers: bool = False
     # Forgot-password links: lifetime of the emailed token and where the link points.
     # Empty FRONTEND_URL = use the requesting page's Origin (works with the Vite proxy).
     password_reset_token_expire_minutes: int = 30
@@ -92,8 +140,56 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     smtp_from: str = ""
 
-    # ── Documents (OCR uploads kept on disk) ───────────────────────────────
+    # ── Documents (uploaded scans) ─────────────────────────────────────────
+    # "local": files under UPLOAD_DIR. Correct for one instance only — a second
+    #          replica cannot see what the first wrote, and the OCR worker
+    #          cannot read what the API just stored.
+    # "s3":    any S3-compatible service (AWS, MinIO, R2, Spaces); required as
+    #          soon as more than one process handles documents.
+    storage_backend: Literal["local", "s3"] = "local"
     upload_dir: str = "uploads"
+    s3_bucket: str = ""
+    # Empty endpoint = real AWS S3; set it for MinIO / R2 / Spaces.
+    s3_endpoint_url: str = ""
+    s3_region: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_prefix: str = "documents"
+
+    # ── Redis (shared queue + rate limiting) ───────────────────────────────
+    # Empty = single-process mode: OCR runs as a FastAPI background task and the
+    # login limiter counts in memory. Both are correct for one worker and wrong
+    # for several — set REDIS_URL to make them shared and durable.
+    redis_url: str = ""
+    # Where enqueued OCR jobs are read from; must match the worker's queue.
+    queue_name: str = "einvoice:ocr"
+    # Give up on an OCR job after this long. A 20-page scan at the "accurate"
+    # profile can legitimately take minutes, so this is generous.
+    job_timeout_seconds: int = 1800
+
+    # ── Invoice Registration Portal (IRP / GSP) ────────────────────────────
+    # "mock":  in-process simulator. The whole submission path runs and the IRN
+    #          it returns is the real one for the document, but nothing is filed
+    #          with the government and its signatures are not signatures.
+    # "nic":   the real portal (or a GSP proxying it unchanged). Needs the
+    #          credentials below and NIC's public key, and refuses to start
+    #          without them.
+    irp_backend: Literal["mock", "nic"] = "mock"
+    # Sandbox by default: pointing at production takes a deliberate edit.
+    irp_base_url: str = "https://einv-apisandbox.nic.in"
+    irp_client_id: str = ""
+    irp_client_secret: str = ""
+    irp_username: str = ""
+    irp_password: str = ""
+    # The GSTIN these credentials belong to. An invoice whose seller GSTIN is
+    # anything else is refused before it reaches the portal.
+    irp_gstin: str = ""
+    # NIC's public key or certificate (PEM or DER), used to encrypt the login.
+    irp_public_key_path: str = ""
+    irp_timeout_seconds: int = 30
+    # Total tries for a *retryable* failure (network, 5xx). A document the
+    # portal understood and refused is never retried.
+    irp_max_attempts: int = 3
 
     # ── Database ───────────────────────────────────────────────────────────
     database_url: str = "sqlite+aiosqlite:///./einvoice.db"
@@ -128,6 +224,9 @@ class Settings(BaseSettings):
     ocr_dpi: int = 200
     ocr_max_file_mb: int = 20
     ocr_max_pages: int = 20
+    # OCR jobs allowed to run at once. Each pins a worker thread for tens of
+    # seconds, so this bounds how much of the pool document intake can take.
+    ocr_max_concurrent_jobs: int = 2
     ocr_use_gpu: bool = False
     # oneDNN CPU acceleration; off by default because PaddlePaddle 3.3 fails
     # on the OCR models with it enabled (see app/core/ocr_engine.py).
@@ -146,6 +245,11 @@ class Settings(BaseSettings):
 
     # ── Derived properties ─────────────────────────────────────────────────
     @property
+    def uses_redis(self) -> bool:
+        """True when a shared queue and rate limiter are configured."""
+        return bool(self.redis_url.strip())
+
+    @property
     def origins_list(self) -> list[str]:
         """Returns CORS allowed origins as a parsed list."""
         return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
@@ -157,11 +261,74 @@ class Settings(BaseSettings):
 
     @field_validator("secret_key")
     @classmethod
-    def secret_key_must_be_strong(cls, value: str) -> str:
-        """Rejects obviously weak secret keys in non-development environments."""
+    def secret_key_must_be_long_enough(cls, value: str) -> str:
+        """Rejects secret keys that are too short to be a meaningful HMAC key."""
         if len(value) < 32:
             raise ValueError("SECRET_KEY must be at least 32 characters.")
         return value
+
+    @model_validator(mode="after")
+    def reject_default_secret_outside_development(self) -> Settings:
+        """Refuses to start with the repository's public dev key off development.
+
+        The length check above cannot catch this on its own: the shipped default
+        is 49 characters, so without this an environment that simply forgot to
+        set ``SECRET_KEY`` would boot happily and sign every JWT with a key that
+        anyone can read in the source tree.
+        """
+        if self.secret_key == DEV_SECRET_KEY and self.environment != "development":
+            raise ValueError(
+                f"SECRET_KEY is still the built-in development key while "
+                f"ENVIRONMENT={self.environment}. Generate a real one, e.g. "
+                "`python -c \"import secrets; print(secrets.token_urlsafe(48))\"`."
+            )
+        return self
+
+    @property
+    def irp_is_live(self) -> bool:
+        """True when submissions actually reach the government portal."""
+        return self.irp_backend == "nic"
+
+    @property
+    def refresh_cookie_is_secure(self) -> bool:
+        """Whether the refresh cookie carries ``Secure``.
+
+        Defaults to on everywhere but development, where the dev server is
+        plain HTTP and a Secure cookie would simply never be stored.
+        ``SameSite=None`` is meaningless without it, so that forces it on.
+        """
+        if self.refresh_cookie_secure is not None:
+            return self.refresh_cookie_secure
+        return self.environment != "development" or self.refresh_cookie_samesite == "none"
+
+    @model_validator(mode="after")
+    def require_irp_credentials_for_the_live_backend(self) -> Settings:
+        """Refuses to start with ``IRP_BACKEND=nic`` and nothing to log in with.
+
+        A missing credential would otherwise surface as a failed submission at
+        the worst possible moment — after a user has built an invoice and
+        pressed Submit.
+        """
+        if self.irp_backend != "nic":
+            return self
+        missing = [
+            name
+            for name, value in (
+                ("IRP_CLIENT_ID", self.irp_client_id),
+                ("IRP_CLIENT_SECRET", self.irp_client_secret),
+                ("IRP_USERNAME", self.irp_username),
+                ("IRP_PASSWORD", self.irp_password),
+                ("IRP_GSTIN", self.irp_gstin),
+                ("IRP_PUBLIC_KEY_PATH", self.irp_public_key_path),
+            )
+            if not value.strip()
+        ]
+        if missing:
+            raise ValueError(
+                "IRP_BACKEND=nic requires " + ", ".join(missing) + ". "
+                "Use IRP_BACKEND=mock to run without a portal account."
+            )
+        return self
 
     @property
     def is_production(self) -> bool:

@@ -262,6 +262,13 @@ class InvoiceResponse(BaseModel):
         ack_no: IRP acknowledgement number.
         ack_date: IRP acknowledgement timestamp.
         signed_qr_code: Signed QR code from the IRP.
+        signed_invoice: Signed invoice JWT (only the live portal issues one).
+        irp_backend: Which backend registered it — ``nic`` (filed with the
+            government) or ``mock`` (simulated locally; not filed).
+        irp_submitted_at: When the portal accepted the document.
+        irn_cancelled_at: When the IRN was cancelled, if it was.
+        irn_cancel_reason: Cancellation reason code (1-4).
+        irn_cancel_remarks: Remark sent to the portal with the cancellation.
         notes: Client-visible notes.
         terms: Payment terms text.
         created_at: UTC creation timestamp.
@@ -301,6 +308,12 @@ class InvoiceResponse(BaseModel):
     ack_no: str | None
     ack_date: str | None
     signed_qr_code: str | None
+    signed_invoice: str | None = None
+    irp_backend: str | None = None
+    irp_submitted_at: datetime | None = None
+    irn_cancelled_at: datetime | None = None
+    irn_cancel_reason: str | None = None
+    irn_cancel_remarks: str | None = None
     notes: str | None
     terms: str | None
     created_at: datetime
@@ -374,3 +387,21 @@ class DashboardStatsResponse(BaseModel):
     by_status: dict[str, int] = Field(default_factory=dict)
     amount_by_status: dict[str, float] = Field(default_factory=dict)
     total_amount: float = 0.0
+
+
+class IrpSubmissionResponse(BaseModel):
+    """Result of filing an invoice with the IRP.
+
+    Attributes:
+        invoice: The invoice, now carrying its IRN, acknowledgement and QR.
+        duplicate: True when the portal already held this document and the
+            existing registration was adopted rather than a new one created.
+        backend: Which backend filed it — ``nic`` or ``mock``.
+        live: False when ``backend`` is the simulator, i.e. nothing actually
+            reached the government.
+    """
+
+    invoice: InvoiceResponse
+    duplicate: bool
+    backend: str
+    live: bool

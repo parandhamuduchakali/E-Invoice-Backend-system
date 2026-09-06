@@ -26,11 +26,14 @@ from app.models.client import Client
 from app.models.user import User, UserRole
 from app.schemas.user import (
     SELLER_PROFILE_FIELDS,
+    TokenResponse,
     UserAdminUpdateRequest,
     UserCreateRequest,
     UserResponse,
     UserUpdateRequest,
+    normalise_email,
 )
+from app.services.auth_service import issue_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,44 @@ async def ensure_admin_exists(db: AsyncSession) -> bool:
     return True
 
 
+async def normalise_user_emails(db: AsyncSession) -> int:
+    """Lower-cases any stored address that predates email normalisation.
+
+    New accounts are normalised by the request schemas, but rows created
+    before that still carry the casing the user typed, which breaks the
+    forgot-password lookup.  Runs at startup next to :func:`ensure_admin_exists`.
+
+    A row whose lower-cased address would collide with another account is left
+    untouched and logged: merging two real accounts is an operator decision,
+    not something startup should silently do.
+
+    Returns:
+        The number of addresses rewritten.
+    """
+    users = (await db.execute(select(User))).scalars().all()
+    taken = {u.email for u in users}
+    changed = 0
+    for user in users:
+        wanted = normalise_email(user.email)
+        if wanted == user.email:
+            continue
+        if wanted in taken:
+            logger.warning(
+                "User id=%d email '%s' cannot be normalised: '%s' already exists. "
+                "Resolve the duplicate manually.",
+                user.id, user.email, wanted,
+            )
+            continue
+        taken.discard(user.email)
+        taken.add(wanted)
+        user.email = wanted
+        changed += 1
+    if changed:
+        await db.flush()
+        logger.warning("Normalised %d user email address(es) to lower case.", changed)
+    return changed
+
+
 async def _validate_client_in_workspace(db: AsyncSession, client_id: int, owner_id: int) -> None:
     result = await db.execute(select(Client.owner_id).where(Client.id == client_id))
     client_owner = result.scalar_one_or_none()
@@ -89,6 +130,24 @@ async def list_members(db: AsyncSession, actor: User) -> list[UserResponse]:
         query = query.where((User.id == ws) | (User.organization_id == ws))
     users = (await db.execute(query)).scalars().all()
     return [UserResponse.model_validate(u) for u in users]
+
+
+async def get_member(db: AsyncSession, actor: User, user_id: int) -> UserResponse | None:
+    """The member as the actor may see them, or None when out of reach.
+
+    Same visibility rule as :func:`update_member` — admins see everyone,
+    managers only their own workspace — but returns None instead of raising:
+    the only caller is the audit trail capturing a "before" snapshot, and a
+    failed lookup there must not change the status code of the real request.
+    """
+    if not has_permission(actor, Permission.USERS_MANAGE):
+        return None
+    target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if target is None:
+        return None
+    if actor.role != UserRole.ADMIN and workspace_id(target) != workspace_id(actor):
+        return None
+    return UserResponse.model_validate(target)
 
 
 async def create_member(db: AsyncSession, actor: User, payload: UserCreateRequest) -> UserResponse:
@@ -196,8 +255,20 @@ async def update_member(
     return UserResponse.model_validate(target)
 
 
-async def change_password(db: AsyncSession, user: User, current_password: str, new_password: str) -> None:
+async def change_password(
+    db: AsyncSession, user: User, current_password: str, new_password: str
+) -> TokenResponse:
     """Changes the caller's own password after re-verifying the current one.
+
+    Bumps ``token_version``, which revokes every access and refresh token
+    issued before this call — the same thing the emailed reset and a
+    manager-driven reset already do.  Changing your own password is the flow
+    someone reaches for after a suspected compromise, so it must not be the
+    one that leaves the attacker's sessions alive.
+
+    Returns:
+        A freshly issued token pair, so the device that made the change stays
+        signed in while every other session is cut.
 
     Raises:
         AuthenticationError: When ``current_password`` is wrong.
@@ -205,8 +276,10 @@ async def change_password(db: AsyncSession, user: User, current_password: str, n
     if not verify_password(current_password, user.hashed_password):
         raise AuthenticationError("Current password is incorrect.")
     user.hashed_password = hash_password(new_password)
+    user.token_version = (user.token_version or 0) + 1
     await db.flush()
-    logger.info("User id=%d changed their password.", user.id)
+    logger.info("User id=%d changed their password; earlier sessions revoked.", user.id)
+    return issue_tokens(user)
 
 
 async def get_workspace_owner(db: AsyncSession, user: User) -> UserResponse:
