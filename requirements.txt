@@ -3,6 +3,14 @@
 # Keep the venv OUTSIDE OneDrive / cloud-synced folders (see README "Notes").
 # Verified on Windows 11 / Python 3.13 in a clean venv (2026-09-06): full test suite
 # and real end-to-end OCR of a GST invoice pass with these versions.
+#
+# ── Python 3.11–3.13 ONLY ──────────────────────────────────────────────────
+# PaddlePaddle publishes no wheels for 3.14 (`pip install paddlepaddle` there
+# fails with "from versions: none"), so the whole install aborts and the OCR
+# page reports the engine as unavailable. Create the venv with an interpreter
+# in range:  py -3.13 -m venv .venv
+# Everything except the OCR stack runs fine on 3.14 if you need it — install
+# this file minus the paddle* lines, or set OCR_BACKEND=llamaparse.
 
 # ── Web framework ──────────────────────────────────────────────────────────
 fastapi==0.115.0
@@ -11,6 +19,12 @@ uvicorn[standard]==0.30.6
 # ── Database ───────────────────────────────────────────────────────────────
 sqlalchemy==2.0.35
 aiosqlite==0.20.0
+# Schema migrations — the supported path for any database other than the
+# SQLite dev file (see README "Schema changes").
+alembic==1.13.3
+# PostgreSQL driver for the async engine (docker-compose, production).
+# SQLite needs none of this; asyncpg is unused until DATABASE_URL points at Postgres.
+asyncpg==0.29.0
 greenlet==3.1.1
 
 # ── Auth & security ────────────────────────────────────────────────────────
@@ -22,6 +36,23 @@ python-multipart==0.0.9
 pydantic[email]==2.9.2
 pydantic-settings==2.5.2
 python-dotenv==1.0.1
+
+# ── Shared queue + rate limiting (optional) ────────────────────────────────
+# Only used when REDIS_URL is set. Without it the API runs OCR as an in-process
+# background task and counts login attempts in memory — correct for a single
+# worker, wrong for several. See README "Scaling out".
+arq==0.26.1
+redis==5.0.8
+
+# ── Object storage (optional) ──────────────────────────────────────────────
+# Only used when STORAGE_BACKEND=s3. Required as soon as more than one process
+# handles documents, because local disk is not shared.
+boto3==1.35.36
+
+# ── Metrics (optional) ─────────────────────────────────────────────────────
+# Exposes /metrics. Without it the endpoint says metrics are disabled and the
+# instrumentation is a no-op, so a minimal deployment can leave it out.
+prometheus-client==0.21.0
 
 # ── HTTP client (tests + LlamaParse) ───────────────────────────────────────
 httpx==0.27.2
@@ -49,4 +80,6 @@ llama-cloud>=2.8
 # ── Testing & code quality ─────────────────────────────────────────────────
 pytest==8.3.3
 pytest-asyncio==0.24.0
+# In-process Redis so the shared rate limiter is tested for real, not mocked.
+fakeredis>=2.23
 ruff==0.6.9

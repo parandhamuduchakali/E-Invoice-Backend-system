@@ -15,9 +15,11 @@ class UserRole(str, enum.Enum):
     """Access level of a user (see :mod:`app.core.permissions` for the matrix).
 
     Attributes:
-        ADMIN: Platform administrator — full rights in their own workspace plus
-            user management across every workspace (does not read other
-            workspaces' invoices).
+        ADMIN: Platform administrator — full rights in their own workspace,
+            user management across every workspace, and (by sending
+            ``X-Workspace-Id``) the ability to read and manage another
+            workspace's clients and invoices. See
+            :func:`app.core.permissions.resolve_workspace_id`.
         MANAGER: Owns a workspace; full control of its clients, invoices,
             seller profile and members.
         ENGINEER: Operates a workspace: creates/edits clients and invoices,

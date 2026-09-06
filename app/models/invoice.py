@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import enum
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
@@ -18,6 +19,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -100,7 +102,9 @@ EXPORT_SUPPLY_TYPES = {SupplyType.EXPWP, SupplyType.EXPWOP}
 class Invoice(Base):
     """A single invoice document owned by a user and addressed to a client.
 
-    Monetary values are stored rounded to two decimal places in INR.
+    Monetary values are exact decimals (``Numeric(15, 2)``) in INR, never
+    binary floats: an invoice total that is filed with the IRP has to be
+    the number that was computed, not the nearest representable double.
 
     Attributes:
         id: Auto-incremented primary key.
@@ -137,6 +141,12 @@ class Invoice(Base):
         ack_no: IRP acknowledgement number.
         ack_date: IRP acknowledgement timestamp as returned by the portal.
         signed_qr_code: Signed QR code payload returned by the IRP.
+        signed_invoice: Signed invoice JWT from the IRP (live backend only).
+        irp_backend: Which backend registered it — ``nic`` or ``mock``.
+        irp_submitted_at: When the document was accepted by the portal.
+        irn_cancelled_at: When the IRN was cancelled, if it was.
+        irn_cancel_reason: Cancellation reason code (1-4).
+        irn_cancel_remarks: Free-text cancellation remark sent to the portal.
         notes: Free-form notes visible to the client.
         terms: Payment terms and conditions.
         created_at: UTC timestamp of record creation.
@@ -191,20 +201,30 @@ class Invoice(Base):
     ship_to: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     # ── Values ──────────────────────────────────────────────────────────
-    subtotal: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    subtotal: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
     tax_rate: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    tax_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    igst_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    cgst_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    sgst_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    discount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    total: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    tax_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    igst_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    cgst_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    sgst_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    discount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    total: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
 
     # ── IRP registration result ─────────────────────────────────────────
     irn: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
     ack_no: Mapped[str | None] = mapped_column(String(50), nullable=True)
     ack_date: Mapped[str | None] = mapped_column(String(30), nullable=True)
     signed_qr_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The signed invoice JWT. Only the live portal produces a real one, so this
+    # stays null for anything the mock backend registered.
+    signed_invoice: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Which backend filed it, so a row registered against the mock is never
+    # mistaken for one the government has seen.
+    irp_backend: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    irp_submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    irn_cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    irn_cancel_reason: Mapped[str | None] = mapped_column(String(1), nullable=True)
+    irn_cancel_remarks: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     terms: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -261,16 +281,16 @@ class LineItem(Base):
     hsn_code: Mapped[str | None] = mapped_column(String(8), nullable=True)
     is_service: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     unit: Mapped[str | None] = mapped_column(String(8), nullable=True)
-    quantity: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
-    unit_price: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    discount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    taxable_value: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(15, 3), default=Decimal("1.000"), nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    discount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    taxable_value: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
     gst_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
-    igst_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    cgst_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    sgst_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    total_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    igst_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    cgst_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    sgst_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
+    total_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
 
     invoice: Mapped[Invoice] = relationship("Invoice", back_populates="line_items")
 

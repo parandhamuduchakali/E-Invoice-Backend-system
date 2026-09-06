@@ -13,26 +13,35 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, status
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import auth_cookies
 from app.core.dependencies import get_current_user
-from app.core.permissions import ROLE_PERMISSIONS, Permission, require
+from app.core.permissions import ROLE_PERMISSIONS, Permission, require, workspace_id
 from app.database import get_db
+from app.models.audit import AuditAction
 from app.models.user import User
 from app.schemas.user import (
     PasswordChangeRequest,
+    TokenResponse,
     UserAdminUpdateRequest,
     UserCreateRequest,
     UserResponse,
     UserUpdateRequest,
 )
-from app.services import user_service
+from app.services import audit_service, user_service
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/users", tags=["Users"])
+
+# The GST seller block on a workspace owner. Changing any of these changes what
+# every future e-invoice claims about the supplier, so it is audited under its
+# own action rather than as a plain profile edit.
+SELLER_FIELDS = frozenset(
+    {"legal_name", "trade_name", "gstin", "address1", "address2", "location", "pincode", "state_code", "phone"}
+)
 
 
 @router.patch("/me", response_model=UserResponse, summary="Update current user profile")
@@ -52,22 +61,61 @@ async def update_me(
         409 Conflict: When the new email is already taken.
         422 Unprocessable Entity: Seller fields sent by a workspace member.
     """
-    return await user_service.update_profile(db, current_user, payload)
+    before = UserResponse.model_validate(current_user)
+    after = await user_service.update_profile(db, current_user, payload)
+    changes = audit_service.diff(before, after)
+    if changes:
+        seller_changed = SELLER_FIELDS & set(changes)
+        await audit_service.record(
+            db,
+            action=AuditAction.SELLER_PROFILE_UPDATED if seller_changed else AuditAction.PROFILE_UPDATED,
+            entity_type="user",
+            entity_id=current_user.id,
+            summary=(
+                f"Updated the seller profile ({', '.join(sorted(seller_changed))})."
+                if seller_changed
+                else f"Updated own profile ({', '.join(sorted(changes))})."
+            ),
+            actor=current_user,
+            workspace_id=workspace_id(current_user),
+            changes=changes,
+        )
+    return after
 
 
-@router.post("/me/password", status_code=status.HTTP_204_NO_CONTENT, response_model=None, response_class=Response, summary="Change own password")
+@router.post("/me/password", response_model=TokenResponse, summary="Change own password")
 async def change_password(
     payload: PasswordChangeRequest,
+    response: Response,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> None:
+) -> TokenResponse:
     """Change the caller's password after re-verifying the current one.
+
+    Every session that existed before the change is signed out.  The returned
+    token pair replaces the caller's own tokens, so the device making the
+    change stays signed in.
 
     Raises:
         401 Unauthorized: Current password is wrong.
         422 Unprocessable Entity: New password too short or same as the old one.
     """
-    await user_service.change_password(db, current_user, payload.current_password, payload.new_password)
+    tokens = await user_service.change_password(
+        db, current_user, payload.current_password, payload.new_password
+    )
+    await audit_service.record(
+        db,
+        action=AuditAction.PASSWORD_CHANGED,
+        entity_type="user",
+        entity_id=current_user.id,
+        summary="Changed own password; all other sessions were signed out.",
+        actor=current_user,
+        workspace_id=workspace_id(current_user),
+    )
+    # The bumped token_version invalidated the cookie this browser is holding;
+    # replace it with the new pair so the device that made the change stays
+    # signed in, exactly as the body's access token does.
+    return auth_cookies.attach(response, tokens)
 
 
 @router.get("/workspace", response_model=UserResponse, summary="Workspace owner profile")
@@ -111,7 +159,23 @@ async def create_user(
         404 / 403: ``client_id`` unknown or outside the workspace.
         409 Conflict: Email already registered.
     """
-    return await user_service.create_member(db, current_user, payload)
+    member = await user_service.create_member(db, current_user, payload)
+    await audit_service.record(
+        db,
+        action=AuditAction.USER_CREATED,
+        entity_type="user",
+        entity_id=member.id,
+        summary=f"Created {member.role.value} account '{member.email}'.",
+        actor=current_user,
+        workspace_id=member.organization_id or member.id,
+        changes=audit_service.context(
+            email=member.email,
+            full_name=member.full_name,
+            role=member.role.value,
+            client_id=member.client_id,
+        ),
+    )
+    return member
 
 
 @router.patch("/{user_id}", response_model=UserResponse, summary="Update a workspace member")
@@ -128,4 +192,22 @@ async def update_user(
         403 Forbidden: Role not assignable, or changing your own role / deactivating yourself.
         422 Unprocessable Entity: ``client`` role without a client record.
     """
-    return await user_service.update_member(db, current_user, user_id, payload)
+    before = await user_service.get_member(db, current_user, user_id)
+    after = await user_service.update_member(db, current_user, user_id, payload)
+    changes = audit_service.diff(before, after)
+    if payload.password:
+        # The hash never reaches UserResponse, so a manager resetting a
+        # member's password would otherwise leave no trace at all.
+        changes["password_reset"] = {"from": None, "to": True}
+    if changes:
+        await audit_service.record(
+            db,
+            action=AuditAction.USER_UPDATED,
+            entity_type="user",
+            entity_id=user_id,
+            summary=f"Updated account '{after.email}' ({', '.join(sorted(changes))}).",
+            actor=current_user,
+            workspace_id=after.organization_id or after.id,
+            changes=changes,
+        )
+    return after

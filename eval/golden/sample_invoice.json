@@ -1,0 +1,78 @@
+{
+  "document": "sample_invoice.pdf",
+  "notes": [
+    "Ground truth read off s_data/sample_invoice.png by eye, not copied from",
+    "pipeline output \u2014 a golden file derived from the system it grades is worthless.",
+    "",
+    "All three GSTINs on this document are REDACTED (grey boxes over",
+    "'GSTIN: 2****00', '29****ZS', '29****ZW'), so the correct extraction is an",
+    "empty list. OCR emitting 'GSTIN:2' / '00' / 'ZS' / 'ZW' fragments is right,",
+    "not a miss. Do not 'fix' this by adding GSTINs here.",
+    "",
+    "The document is a dummy: QTY reads 0.00 while Rate is 19.00 and Taxable",
+    "Value is 6,400.00, and its own Line Total row prints 'NaN'. Its single item",
+    "row therefore cannot satisfy quantity x rate = amount. The extractor is",
+    "expected to return that row anyway, carrying a warning that says so \u2014 a row",
+    "the user can see and correct beats an empty draft with no explanation."
+  ],
+  "expected": {
+    "invoice_numbers": [
+      "234694KF48"
+    ],
+    "dates": [
+      "2020-07-02"
+    ],
+    "gstins": [],
+    "hsn_codes": [
+      "9401"
+    ],
+    "irn": "def8077c6256c7742085a71875aad0d79207b2e260581875307d2cd519a7e57f",
+    "total_amount": 10000.0,
+    "place_of_supply_code": "29",
+    "state_codes": [
+      "07",
+      "29"
+    ],
+    "currency": "INR",
+    "reverse_charge": false,
+    "line_item_count": 1
+  },
+  "document_facts": {
+    "seller": "3MXYZ, CFVGB, KARNATAKA, 560023",
+    "bill_to": {
+      "name": "HDFC",
+      "address": "234,Karnataka",
+      "state": "DELHI",
+      "state_code": "07"
+    },
+    "ship_to": {
+      "name": "leg name15",
+      "address": "amr tech park",
+      "state": "KARNATAKA",
+      "state_code": "29"
+    },
+    "item_row": {
+      "description": "item15",
+      "hsn_code": "9401",
+      "quantity": 0.0,
+      "unit": null,
+      "rate": 19.0,
+      "total": 1000.0,
+      "taxable_value": 6400.0,
+      "cgst": {
+        "rate": 6.0,
+        "amount": 384.0
+      },
+      "sgst": {
+        "rate": 6.0,
+        "amount": 384.0
+      },
+      "igst": {
+        "rate": 0.0,
+        "amount": 0.0
+      }
+    },
+    "invoice_total": 10000.0,
+    "amount_in_words": "Ten Thousand Rupees Only"
+  }
+}

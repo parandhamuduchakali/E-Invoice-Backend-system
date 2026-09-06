@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -74,22 +74,40 @@ async def create_client(
     return ClientResponse.model_validate(client)
 
 
-async def list_clients(db: AsyncSession, owner_id: int) -> list[ClientResponse]:
-    """Returns all clients owned by the given user.
+async def list_clients(
+    db: AsyncSession,
+    owner_id: int,
+    *,
+    limit: int = 500,
+    offset: int = 0,
+    search: str | None = None,
+) -> list[ClientResponse]:
+    """Returns a bounded page of the clients owned by the given user.
+
+    The query is always limited: a workspace that grows to tens of thousands of
+    clients would otherwise load every row into memory on each request. The
+    default ceiling is high enough that the UI's client picker still gets one
+    page, and ``search`` lets it filter server-side instead of fetching more.
 
     Args:
         db: Active database session.
         owner_id: ID of the requesting user.
+        limit: Maximum rows to return.
+        offset: Rows to skip, for paging.
+        search: Case-insensitive match on name, email or GSTIN.
 
     Returns:
-        List of :class:`~app.schemas.client.ClientResponse` objects.
+        List of :class:`~app.schemas.client.ClientResponse` objects, by name.
     """
-    try:
-        result = await db.execute(
-            select(Client)
-            .where(Client.owner_id == owner_id)
-            .order_by(Client.name)
+    query = select(Client).where(Client.owner_id == owner_id)
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.where(
+            or_(Client.name.ilike(term), Client.email.ilike(term), Client.gstin.ilike(term))
         )
+
+    try:
+        result = await db.execute(query.order_by(Client.name).offset(offset).limit(limit))
         clients = result.scalars().all()
     except Exception:
         logger.exception("Failed to list clients for user id=%d.", owner_id)

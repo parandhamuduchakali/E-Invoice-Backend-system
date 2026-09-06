@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  # A new push supersedes the run in flight for the same ref.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 3.13, not 3.14: PaddlePaddle publishes no 3.14 wheels, so the OCR
+      # stack cannot install there (see README, "Python version").
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      # The API, the tests and the extraction layer need none of PaddlePaddle's
+      # ~1.5 GB — the suite injects a fake engine. Installing the light set
+      # keeps CI to about a minute; the OCR stack is exercised by the recorded
+      # fixtures the eval harness replays.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            fastapi==0.115.0 'uvicorn[standard]==0.30.6' \
+            sqlalchemy==2.0.35 aiosqlite==0.20.0 alembic==1.13.3 greenlet==3.1.1 \
+            'python-jose[cryptography]==3.3.0' bcrypt==5.0.0 python-multipart==0.0.9 \
+            'pydantic[email]==2.9.2' pydantic-settings==2.5.2 python-dotenv==1.0.1 \
+            httpx==0.27.2 pytest==8.3.3 pytest-asyncio==0.24.0 ruff==0.6.9 \
+            'numpy>=1.26,<2.4' opencv-contrib-python-headless==4.10.0.84 'pymupdf>=1.24' \
+            arq==0.26.1 redis==5.0.8 'fakeredis>=2.23'
+
+      - name: Lint
+        run: ruff check app tests
+
+      - name: Test
+        run: pytest -q
+
+      # The worker is a separate entry point that nothing else imports, so a
+      # break in it would otherwise only surface in production.
+      - name: Worker module imports
+        run: python -c "from app.worker import WorkerSettings; print(WorkerSettings.queue_name)"
+
+      # Guards the extraction layer against silently getting worse. Replays
+      # recorded OCR output, so it needs no model weights.
+      - name: Extraction quality gate
+        run: python -m app.eval --fail-under 0.90
+
+      # A migration that cannot build the schema from nothing is not a migration.
+      - name: Migrations build a schema from scratch
+        env:
+          DATABASE_URL: sqlite+aiosqlite:///./ci-check.db
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head

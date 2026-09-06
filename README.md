@@ -11,7 +11,9 @@ connect in one of two ways, described in [Connecting the frontend](#connecting-t
 
 ## Features
 
-- **Authentication** — JWT access + refresh tokens (register, login, refresh, `/me`); login attempts are rate limited
+- **Authentication** — JWT access token in the body, refresh token in an `HttpOnly` cookie (register, login, refresh, logout, `/me`); login attempts are rate limited
+- **Audit trail** — append-only record of every invoice, client, user and sign-in event, with before/after values and CSV export
+- **IRP submission** — files the INV-01 with the Invoice Registration Portal, stores the IRN, acknowledgement and signed QR, and cancels within the portal's 24-hour window; runs against an in-process simulator until you have GSP credentials
 - **Clients** — buyers with GSTIN, legal name, state code, place of supply (`BuyerDtls`)
 - **Seller profile** — GSTIN, legal name, registered address on the user (`SellerDtls`)
 - **Invoices** — tax invoice / credit note / debit note, supply type, reverse charge, ship-to and
@@ -19,7 +21,8 @@ connect in one of two ways, described in [Connecting the frontend](#connecting-t
   totals and the tax split are computed server-side
 - **GST e-invoicing** — GSTIN check-digit validation, readiness checklist, INV-01 v1.1 payload,
   IRN / acknowledgement / signed-QR recording (locks the invoice afterwards)
-- **OCR** — upload a PDF or image, get recognised text plus extracted GST fields
+- **OCR** — upload a PDF or image, get recognised text, extracted GST fields, and the item table's
+  rows (description, HSN, qty, rate, GST %, amount) rebuilt from the page layout
 - **Documents** — every upload is stored (deduplicated by content hash) with its OCR result, can be re-run after a failure, downloaded, and linked to the invoice it produced
 - **Dashboard stats**, structured logging, typed error responses, async SQLAlchemy, Swagger UI at `/docs`
 - **Optional SPA hosting** — serves the built frontend from `/` so both deploy as one service
@@ -51,10 +54,17 @@ E-Invoice-Backend-system/
 │   │   ├── client_service.py
 │   │   ├── invoice_service.py      # numbering, GST tax split, IRN recording
 │   │   ├── einvoice_service.py     # INV-01 readiness rules + payload builder
-│   │   └── ocr_service.py          # PDF→image, OpenCV clean-up, field extraction
+│   │   └── ocr_service.py          # PDF→image, OpenCV clean-up, table grid, field extraction
 │   └── api/v1/endpoints/           # auth, users, clients, invoices, gst, ocr
+│   └── eval/                       # extraction scoring: metrics, golden loader, `python -m app.eval`
+├── alembic/                        # schema migrations (env.py reads DATABASE_URL from app.config)
+├── eval/
+│   ├── golden/                     # ground truth, read off the page by a human
+│   └── recorded/                   # real OCR output, replayed so CI needs no model weights
 ├── tests/                          # pytest, in-memory SQLite
 ├── s_data/                         # sample GST invoice (PNG + PDF) for manual OCR checks
+├── Dockerfile                      # two-stage; runs as a non-root user, migrates at start
+├── docker-compose.yml              # API + PostgreSQL, production-shaped
 ├── .env.example
 ├── requirements.txt                # everything: API, OCR stack, LlamaParse client, tests
 └── pyproject.toml                  # ruff + pytest config
@@ -67,8 +77,9 @@ E-Invoice-Backend-system/
 ```bash
 git clone <repo> && cd E-Invoice-Backend-system
 
+# Python 3.11-3.13 — PaddlePaddle ships no 3.14 wheels (see Notes)
 # Keep the venv OUTSIDE OneDrive / cloud-synced folders (see Notes)
-python -m venv C:\venvs\einvoice          # Windows
+py -3.13 -m venv C:\venvs\einvoice        # Windows
 C:\venvs\einvoice\Scripts\activate
 pip install -r requirements.txt           # API + OCR stack + LlamaParse client (~1.5 GB, mostly PaddlePaddle)
 
@@ -80,10 +91,28 @@ Everything is in one `requirements.txt`, including the OCR stack (PaddlePaddle +
 PyMuPDF, about a minute per page on CPU) and the `llama-cloud` client. OCR and LlamaParse imports are lazy,
 so the API still starts if those packages are missing and `/ocr/status` reports `available: false`.
 
-**Schema changes.** On startup the API creates missing tables and, for SQLite, reconciles an existing
-database automatically: new columns are added to populated tables (with model defaults) and empty tables
-whose layout changed are rebuilt. Actions are logged as `SQLite auto-migration: …`. Your data is kept.
-For PostgreSQL or other production databases use a real migration tool (e.g. Alembic).
+**Python version.** Use **3.11–3.13**. PaddlePaddle publishes no wheels for 3.14, so on that interpreter
+`pip install -r requirements.txt` aborts with `No matching distribution found for paddlepaddle` and the
+Scan invoice page reports the engine as unavailable. Everything else (invoices, GST JSON, IRN, RBAC) runs
+on 3.14 if you install this file minus the `paddle*` lines, or set `OCR_BACKEND=llamaparse`.
+`/ocr/status` caches its answer, so restart the server after installing the stack.
+
+**Schema changes.** Alembic owns the schema:
+
+```bash
+alembic upgrade head                          # apply migrations (Docker does this at start)
+alembic revision --autogenerate -m "message"  # after changing a model
+alembic downgrade base && alembic upgrade head   # prove it builds from nothing
+```
+
+Migrations read `DATABASE_URL` and the model metadata from the app itself, so there is no second place
+to keep in sync, and `render_as_batch` is on so the same script runs on SQLite (which cannot `ALTER` a
+column) and PostgreSQL. `compare_type=True` means a column changing from `Float` to `Numeric(15, 2)` is
+actually detected — the kind of change this project made.
+
+For an existing database created before Alembic, run `alembic stamp head` once so it is not treated as
+empty. For local SQLite convenience the app still creates missing tables at startup and reconciles added
+columns (logged as `SQLite auto-migration: …`); that path is a development aid, not a migration story.
 
 ---
 
@@ -106,6 +135,31 @@ browser ──► Vite dev server :5173 ──/api──► FastAPI :8000
 
 If the frontend runs on a different origin instead of through the proxy, its origin must be in
 `ALLOWED_ORIGINS`. The default already includes `localhost` and `127.0.0.1` on ports 5173, 5174 and 3000.
+
+### Docker
+
+```bash
+export SECRET_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
+docker compose up --build          # API on PostgreSQL, migrations run at start
+```
+
+`docker-compose.yml` runs the production shape rather than the dev one: PostgreSQL instead of the SQLite
+file (so money columns get real `NUMERIC` storage), `ENVIRONMENT=production`, JSON logs, and named volumes
+for uploads and PaddleOCR's downloaded weights — a container filesystem is not storage.
+
+The image is two-stage, so PaddlePaddle's build toolchain never reaches the runtime layer, and it runs as
+an unprivileged user. Its `HEALTHCHECK` hits `/ready`, not `/health`, because readiness is what should take
+an instance out of a load balancer.
+
+**Uploads are still local to a container.** Mount shared storage, or move to object storage, before running
+more than one replica — see the caveats below.
+
+### Health checks
+
+| Endpoint | Answers | Use for |
+|---|---|---|
+| `GET /health` | always `ok` while the process runs | liveness — restarting the API because the database blipped turns a recoverable fault into a crash loop |
+| `GET /ready` | `ok`, or `503` with `checks.database: unavailable` | readiness — stop routing traffic to an instance whose database is gone |
 
 ### Production — one service
 
@@ -149,6 +203,7 @@ existing databases get their oldest user promoted at startup.
 | Edit GST seller profile | ✔ | ✔ | — | — |
 | Run OCR | ✔ | ✔ | ✔ | — |
 | Manage users | all workspaces | own workspace | — | — |
+| Read the audit trail | all workspaces | own workspace | — | — |
 | Act on another workspace (`X-Workspace-Id`) | ✔ | — | — | — |
 
 * **client** users are created by a manager with `role=client` and a `client_id`; every list, detail and
@@ -169,7 +224,7 @@ existing databases get their oldest user promoted at startup.
 | `POST /users/` | Create a member: `email`, `full_name`, `password`, `role`, `client_id` (for client users) |
 | `PATCH /users/{id}` | Change `role`, `client_id`, `is_active`, `full_name` |
 | `PATCH /users/me` | Own name/email; seller fields need `seller_profile:write` |
-| `POST /users/me/password` | Change own password (current password re-verified) |
+| `POST /users/me/password` | Change own password (current password re-verified; signs out every other session and returns a fresh token pair) |
 | `GET /users/workspace` | Profile of the workspace owner (seller details for members) |
 
 ---
@@ -181,14 +236,16 @@ All routes are under `/api/v1`. Authenticate with `POST /auth/login`, then send
 
 | Area | Endpoints |
 |---|---|
-| Auth | `POST /auth/register` (creates a manager; first account = admin) · `POST /auth/login` (returns `access_token` + `refresh_token`; `429` + `Retry-After` after too many attempts) · `POST /auth/refresh` (`refresh_token` → new pair) · `POST /auth/forgot-password` (`email`; always `202`) · `POST /auth/reset-password` (`token`, `new_password`; `204`) · `GET /auth/me` |
+| Auth | `POST /auth/register` (creates a manager; first account = admin) · `POST /auth/login` (returns `access_token` in the body, refresh token in an HttpOnly cookie; `429` + `Retry-After` after too many attempts) · `POST /auth/refresh` (no body needed — the cookie carries it) · `POST /auth/logout` (clears the cookie; always `204`) · `POST /auth/forgot-password` (`email`; always `202`) · `POST /auth/reset-password` (`token`, `new_password`; `204`) · `GET /auth/me` |
 | Seller profile | `PATCH /users/me` — `legal_name`, `trade_name`, `gstin`, `address1`, `address2`, `location`, `pincode`, `state_code`, `phone` |
 | Clients | `GET/POST /clients/` · `GET/PATCH/DELETE /clients/{id}` — includes `gstin`, `legal_name`, `trade_name`, `state_code`, `place_of_supply` |
 | Invoices | `GET /invoices/stats?client_id` (per-status counts/amounts) · `GET /invoices/?page&size&status&search&client_id` · `POST /invoices/` (`source_reference` blocks duplicate imports; `document_id` links the stored scan) · `GET/PATCH/DELETE /invoices/{id}` (responses carry `allowed_status_transitions`) |
-| GST e-invoice | `GET /invoices/{id}/einvoice/readiness` · `GET /invoices/{id}/einvoice` · `POST /invoices/{id}/irn` |
+| GST e-invoice | `GET /invoices/{id}/einvoice/readiness` · `GET /invoices/{id}/einvoice` · **`POST /invoices/{id}/einvoice/submit`** (file it with the IRP) · **`POST /invoices/{id}/einvoice/cancel`** (`reason_code`, `remarks`) · `POST /invoices/{id}/irn` (record a response obtained elsewhere) · `GET /invoices/irp/status` (which backend, and whether it is live) |
 | GST reference | `GET /gst/state-codes` · `GET /gst/validate-gstin?gstin=` |
-| OCR | `GET /ocr/status` · `POST /ocr/extract` (multipart `file`; query `preprocess`, `deskew`, `denoise`, `binarize`, `use_text_layer`, `dpi`) — stores the file and returns `document_id` / `duplicate` |
+| OCR | `GET /ocr/status` · `POST /ocr/extract` (multipart `file`; query `preprocess`, `deskew`, `denoise`, `binarize`, `use_text_layer`, `dpi`) — **synchronous**, holds the connection open for the whole parse |
+| Documents | `POST /documents/` — **the production intake**: stores the upload, returns `202` with `status: "pending"`, runs OCR in the background; poll `GET /documents/{id}` until `processed` or `failed` |
 | Documents | `GET /documents/` · `GET /documents/{id}` (text + extracted fields) · `GET /documents/{id}/file` · `POST /documents/{id}/retry` · `DELETE /documents/{id}` (`409` while linked to an invoice) |
+| Audit | `GET /audit/?page&size&action&entity_type&entity_id&actor_id&date_from&date_to&scope` · `GET /audit/actions` · `GET /audit/export.csv` — read-only; there is no write route |
 
 Interactive docs with every request/response schema: `http://127.0.0.1:8000/docs`.
 
@@ -256,13 +313,138 @@ automatically whenever the list or dashboard stats are read, so no scheduler is 
 2. **Clean up (OpenCV)** — grayscale → upscale small images to 1600 px → optional median denoise →
    skew estimation and rotation → optional adaptive threshold.
 3. **Recognise (PaddleOCR)** — detection + recognition; `fast` profile (PP-OCRv6 small) by default.
-4. **Extract** — line-aware label/value pairing (tables come out one cell per line), GSTINs verified
-   by check digit, wrapped 64-hex IRN re-joined, HSN codes from the item table column, dates, totals,
-   GST rates, place of supply, state codes, reverse charge, currency, plus every `Label: value` pair
-   in `key_values`.
+4. **Rebuild the item table** — the engine returns one box per cell with no idea which row or column
+   it belongs to. Each box is projected twice, to a full-width horizontal strip and a full-height
+   vertical strip; non-maximum suppression collapses overlapping strips so what survives is the set of
+   distinct rows and columns. A cell is where a row and a column cross, and takes the text of whichever
+   box overlaps it most. The header row is matched against known column names (description, HSN/SAC,
+   qty, rate, GST %, amount) and every row below it becomes an `ExtractedLineItem` until a totals row
+   closes the table — so the draft invoice carries the document's real per-line quantities and rates
+   instead of the total spread evenly. Suppression is a plain greedy loop, not a tensor op: a page has
+   a few hundred boxes, so this needs no extra dependency.
+5. **Extract** — line-aware label/value pairing (tables come out one cell per line), GSTINs verified
+   by check digit, wrapped 64-hex IRN re-joined, HSN codes from the reconstructed table (falling back
+   to the text scan), dates, totals, GST rates, place of supply, state codes, reverse charge, currency,
+   plus every `Label: value` pair in `key_values`.
+
+Step 4 needs box positions, so it is skipped for the PDF text layer (`use_text_layer=true`) and for
+the LlamaParse backend, which return text without coordinates. `extracted_fields.line_items` is then
+empty and the frontend falls back to its estimate.
 
 Defaults were tuned on a real GST invoice: denoise is **off** (it smeared small table text), deskew on.
 Turn `denoise=true` / `binarize=true` on for noisy paper scans.
+
+### Field extraction: what, then whose
+
+The extractor runs in two passes, because they answer different questions.
+
+The first pass finds **what is on the page**: every checksum-valid GSTIN, every
+date, every amount, every `Label: value` pair. It is deliberately
+undiscriminating — a reviewer scanning for something the second pass missed
+wants everything.
+
+The second pass (`app/services/invoice_fields.py`) answers **whose**. A GSTIN
+is no use to an e-invoice until it is known to be the supplier's rather than
+the buyer's or the consignee's, and getting that backwards files a document
+against the wrong taxpayer. It returns the GST field set with each value
+attributed:
+
+```
+extracted_fields.structured
+├── document   type · number · date · preceding ref · IRN · ack · supply type
+│               place of supply · reverse charge · currency
+├── supplier   legal name · GSTIN · address · place · state · state code · PIN
+├── recipient  the "Bill To" party, same fields
+├── shipping   the "Ship To" consignee, when it differs from the recipient
+├── dispatch   the "Dispatch From" location, when it differs from the supplier
+├── totals     assessable value · IGST · CGST · SGST · total · round-off
+├── warnings   cross-field checks that did not hold
+└── evidence   one entry per field: matched label, method, confidence, section
+```
+
+**How the role is decided.** A GST invoice prints "Bill To" and "Ship To" *side
+by side*, so reading order cannot separate them — on the reference document
+"Details of Customer (Bill to)" and "Details of Consignee (Ship to)" are on the
+same line. Each value is therefore assigned to the heading whose **column band**
+it falls under, bounded below by the item table's header row, so a heading owns
+its block rather than the rest of the page. Without box positions (a PDF text
+layer, LlamaParse) it falls back to reading order, which is right for stacked
+layouts and wrong for side-by-side ones.
+
+Anything above the first heading is the supplier: no invoice labels its own
+letterhead.
+
+**Labels are an open set.** Every field carries a list of aliases matched after
+case, punctuation and spacing are normalised, so `Inv. No.`, `INVOICE NO`,
+`Invoice #` and `Bill Number` are one label. Matching is tried in order of how
+much it can be trusted — the value beside the label, then to its right on the
+same line, then directly below it in the same column, then the same three
+again allowing a fuzzy match for OCR damage (`lnvoice Nurnber`). A label that
+*exactly* names another field is never fuzzy-matched to this one: "IGST Value"
+is one character from "CGST Value" and three different taxes.
+
+Where a value's own structure identifies it — a GSTIN, a PIN code, a 64-hex IRN
+— no label is needed at all.
+
+**Evidence.** Every filled field records the label that matched, the method
+(`label`, `layout`, `pattern`, `fuzzy`, `derived`, `context`), a confidence and
+the section it came from. The confidences are **ordinal, not calibrated**: they
+rank "read off an explicit label" above "inferred from position" above "guessed
+from a fuzzy label", which is what a reviewer needs to decide where to look
+first. 0.8 does not mean "right four times in five".
+
+**Cross-field checks.** A field can be individually plausible and still wrong,
+so relationships are checked and reported (never silently corrected — the value
+may be right and the *other* one misread):
+
+- a GSTIN whose first two digits contradict the printed state code;
+- the same GSTIN on both sides of the transaction;
+- taxable value plus tax that does not reach the printed total;
+- a place of supply that differs from the recipient's state (legitimate for a
+  bill-to/ship-to supply, worth a look);
+- a credit or debit note with no preceding invoice reference, which the IRP
+  rejects.
+
+**It does not guess.** A field with no evidence is `null`. A confidently wrong
+supplier address is worse for the person reviewing it than an empty one: the
+empty field is visibly missing, the wrong one is not.
+
+### Measuring extraction quality
+
+There is no opinion-free way to tell whether a change to the OCR settings or the
+extraction regexes helped, so the extractor is scored against hand-written ground
+truth:
+
+```bash
+python -m app.eval                       # score every golden document
+python -m app.eval --fail-under 0.90     # gate a build on it
+python -m app.eval --record --profile accurate --dpi 300   # re-run the real engine first
+```
+
+```
+field                      P     R    F1      expected -> actual
+invoice_numbers         1.00  1.00  1.00  ok
+gstins                  1.00  1.00  1.00  ok
+...
+macro F1 1.000   exact-match 100.0%   (11/11 fields exact)
+```
+
+Two kinds of file under `eval/`:
+
+| | what it is | when it changes |
+|---|---|---|
+| `eval/golden/<doc>.json` | what the document actually says, read off the page by a human | only when the ground truth was wrong |
+| `eval/recorded/<doc>.ocr.json` | real engine output — every line with its box and confidence | when the engine, its version or its settings change |
+
+Replaying the recording exercises the *extraction* layer (grid, regexes,
+validation) in milliseconds with no model weights, which is what
+`tests/test_extraction_quality.py` runs on every commit. A drop there means
+someone broke the parsing; a drop after re-recording means the engine moved.
+
+A golden file is never generated from pipeline output — one derived from the
+system it grades only measures self-consistency. Note that every GSTIN on the
+bundled `s_data/sample_invoice.pdf` is redacted, so the correct extraction for
+that field is an empty list.
 
 ### Choosing a model profile (CPU only, no GPU)
 
@@ -320,6 +502,136 @@ For real delivery set `EMAIL_BACKEND=smtp` and the `SMTP_*` variables.
 
 ---
 
+## Filing with the IRP
+
+`POST /invoices/{id}/einvoice/submit` builds the INV-01, sends it to the Invoice Registration Portal, and
+stores the IRN, acknowledgement number and signed QR the portal returns. The invoice's financial fields are
+locked afterwards and a draft becomes `sent`.
+
+Readiness is checked first, so a missing seller GSTIN comes back as a list of fields to fix rather than a
+portal error code. `GET /invoices/{id}/einvoice/readiness` answers the same question without submitting.
+
+### Two backends
+
+| | `IRP_BACKEND=mock` (default) | `IRP_BACKEND=nic` |
+|---|---|---|
+| Where the document goes | Nowhere — an in-process simulator | The government portal |
+| IRN | The real one for the document | The real one, issued by the portal |
+| Signed QR / invoice | A clearly-marked unsigned stand-in | Genuine NIC signatures |
+| Needs credentials | No | Yes, all of them |
+
+The mock is not a stub. It computes the IRN the way the portal does — the SHA-256 of seller GSTIN +
+financial year + document type + document number — reports a duplicate for a document it already holds,
+refuses cancellation past 24 hours, and rejects documents missing mandatory fields. That makes the whole
+submission path real except for the one thing it cannot do: sign anything, or tell the government.
+
+`GET /invoices/irp/status` reports which backend is running and whether it is `live`, and the UI says so on
+the invoice rather than showing a user an IRN that exists only in this database. **Test against the NIC
+sandbox before pointing a live GSTIN at it.**
+
+### Duplicates
+
+The IRN is derived from the document, so resubmitting the same invoice number in the same financial year
+produces the same IRN and the portal answers `2150 Duplicate IRN`. That is not treated as a failure: the
+client recomputes the IRN, looks the registration up, and records it with `duplicate: true` in the response.
+Failing instead would leave an invoice that is registered with the government and permanently unrecordable
+here — the one outcome there is no way back from.
+
+### Cancellation
+
+`POST /invoices/{id}/einvoice/cancel` takes a `reason_code` (`1` duplicate, `2` data entry mistake,
+`3` order cancelled, `4` others) and `remarks`. The portal only accepts this within 24 hours of
+registration; past that the API says so and points at a credit note (document type `CRN`) instead of
+forwarding a request it knows will be refused.
+
+### When it fails
+
+| | Meaning | Retry? |
+|---|---|---|
+| `422 IRP_REJECTED` | The portal read the document and refused it; `irp_code` carries the portal's own code | Not unchanged — fix the data |
+| `503 IRP_UNAVAILABLE` | Unreachable, timed out, or `5xx` after the client's own retries | Yes |
+| `503 IRP_NOT_CONFIGURED` | This deployment has no portal credentials | No — configure it |
+
+Transport failures and `5xx` are retried with exponential backoff inside the client; a rejection never is.
+Every attempt is audited, the failures included — those are written through their own database session,
+because the request that produced them is rolled back.
+
+---
+
+## Session tokens
+
+Two tokens, deliberately held in different places:
+
+| | Access token | Refresh token |
+|---|---|---|
+| Lifetime | `ACCESS_TOKEN_EXPIRE_MINUTES` (30) | `REFRESH_TOKEN_EXPIRE_DAYS` (7) |
+| Delivered as | JSON body of `/auth/login` | `HttpOnly` cookie on the same response |
+| Stored by the SPA in | a module variable, memory only | nothing — the browser keeps the cookie |
+| Readable by page scripts | yes | **no** |
+
+The split is what limits the blast radius of an XSS bug: a script that reads the access token gets a
+thirty-minute window that dies with the tab, while a seven-day refresh token would be an account takeover
+that survives every reload. Nothing about the session is written to `localStorage`, so a page reload starts
+with no token and calls `POST /auth/refresh` once to trade the cookie for a new one.
+
+The cookie is `HttpOnly`, `Secure` outside development, `SameSite=Lax`, and scoped to `/api/v1/auth` so it is
+not attached to the requests that have no use for it. A frontend served from a genuinely different site needs
+`REFRESH_COOKIE_SAMESITE=none` (which forces `Secure`); the CORS allow-list still decides who may read the
+response, and a cross-site forged refresh only rotates the victim's own tokens without revealing them.
+
+`POST /auth/logout` clears the cookie. It is unauthenticated and always `204`: a client whose access token has
+already expired must still be able to drop its cookie. Access tokens are stateless, so to revoke every
+outstanding token at once, change the password — that bumps `token_version`, which every token carries.
+
+Non-browser clients that cannot keep a cookie jar can set `REFRESH_TOKEN_IN_BODY=true` to get the refresh
+token in the JSON body as well, and may keep passing it in the `POST /auth/refresh` body (an explicit body
+wins over the cookie). A browser SPA that does this has given back everything the cookie bought.
+
+---
+
+## Audit trail
+
+`app/services/audit_service.py` writes an append-only business event for every change that a GST or
+accounting review would ask about — separate from the request log in `app/middleware.py`, which answers
+"what traffic did the service see?" rather than "who changed this invoice, and from what to what?".
+
+Recorded actions (`GET /audit/actions` returns the catalogue):
+
+| Area | Actions |
+|---|---|
+| Auth | `auth.registered` · `auth.login_succeeded` · `auth.login_failed` · `auth.logout` · `auth.password_changed` · `auth.password_reset_requested` · `auth.password_reset_completed` |
+| Users | `user.created` · `user.updated` (including `password_reset`) · `user.profile_updated` · `seller_profile.updated` |
+| Clients | `client.created` · `client.updated` · `client.deleted` |
+| Invoices | `invoice.created` · `invoice.updated` · `invoice.deleted` · `invoice.einvoice_generated` · `invoice.irn_recorded` |
+| Documents | `document.uploaded` · `document.deleted` · `document.ocr_retried` |
+
+Each row carries the actor (id, plus their email and role **as captured at the time**), the workspace, the
+affected record, a one-line summary, the caller's IP and the `X-Request-ID` that ties it back to the access
+log, and a `changes` object: `{field: {"from": old, "to": new}}` for updates, or the relevant values for
+everything else.
+
+What makes it trustworthy:
+
+* **Append-only.** SQLAlchemy mapper listeners reject any update or delete of a persisted `AuditEvent`, and no
+  endpoint exposes a write. That is an application-level guarantee: to extend it to the database, grant the
+  application role only `INSERT` and `SELECT` on `audit_events`.
+* **Same transaction as the change.** The event commits with the change it describes, so a rolled-back update
+  never leaves a row claiming it happened, and a committed one is never missing its row. Failed logins are the
+  exception — the request that produced them is discarded, so they are written through their own session.
+* **Survives the actor.** `actor_id` is `ON DELETE SET NULL`, and the email and role are denormalised onto the
+  row, so deleting a user cannot erase the record of what they did.
+* **No secrets.** Passwords, hashes and tokens are stripped before anything is stored; a manager resetting a
+  member's password records `password_reset: true` and nothing else. Bulk values (a signed QR code, a line-item
+  list) are abbreviated rather than copied.
+
+Reading it is `audit:read` — managers and admins only, because the trail names other members and carries
+before/after values the other roles cannot otherwise see. It is workspace-scoped like every other resource;
+admins may pass `scope=all` for the platform-wide view, which is also the only place failed logins against
+unregistered addresses appear. `GET /audit/export.csv` exports the current filter, oldest first, capped at
+10,000 rows — narrow the date range to export a longer history in parts.
+
+---
+
 ## Logging
 
 One configuration (`app/logging_config.py`) covers the whole process, so application logs, uvicorn's
@@ -354,15 +666,34 @@ ccache hint, PyMuPDF's `fitz` alias) are suppressed; other `warnings.warn` calls
 | Variable | Default | Description |
 |---|---|---|
 | `ALLOW_SELF_REGISTRATION` | `true` | `false` = only the first (admin) account can self-register; others are created by managers |
-| `SECRET_KEY` | *(required)* | JWT signing secret — min 32 chars |
+| `SECRET_KEY` | *(required)* | JWT signing secret — min 32 chars. The built-in development key is public in this repo, so the app refuses to start on it unless `ENVIRONMENT=development` |
 | `ALGORITHM` | `HS256` | JWT algorithm |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | Refresh token lifetime (`POST /auth/refresh`) |
+| `REFRESH_COOKIE_ENABLED` | `true` | Deliver the refresh token as an `HttpOnly` cookie, out of reach of page scripts |
+| `REFRESH_COOKIE_NAME` / `REFRESH_COOKIE_PATH` | `einvoice_refresh` / `/api/v1/auth` | Cookie name, and the path it is scoped to so it is not sent with unrelated requests |
+| `REFRESH_COOKIE_SAMESITE` | `lax` | `lax` when the SPA and API share a site; `none` (forces `Secure`) for a frontend on a different site |
+| `REFRESH_COOKIE_SECURE` | *(empty)* | Empty = `Secure` everywhere but development. Set explicitly only for an unusual deployment |
+| `REFRESH_TOKEN_IN_BODY` | `false` | Also return the refresh token in the JSON body — for non-browser clients only |
+| `IRP_BACKEND` | `mock` | `mock` simulates the portal in-process; `nic` files for real and needs everything below |
+| `IRP_BASE_URL` | NIC sandbox | Portal root. Production takes a deliberate edit |
+| `IRP_CLIENT_ID` / `IRP_CLIENT_SECRET` | — | GSP or direct API credentials |
+| `IRP_USERNAME` / `IRP_PASSWORD` | — | Portal API user for the taxpayer |
+| `IRP_GSTIN` | — | The GSTIN those credentials act for; an invoice from any other seller is refused before it is sent |
+| `IRP_PUBLIC_KEY_PATH` | — | NIC's public key or certificate (PEM or DER), used to encrypt the login |
+| `IRP_TIMEOUT_SECONDS` / `IRP_MAX_ATTEMPTS` | `30` / `3` | Per-request timeout, and tries for a *retryable* failure |
 | `PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` | `30` | Lifetime of forgot-password links |
 | `FRONTEND_URL` | *(empty)* | Origin used in reset links; empty = the requesting page's `Origin` header |
 | `EMAIL_BACKEND` | `console` | `console` logs emails (reset links appear in the server log); `smtp` sends them |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_USE_TLS` / `SMTP_FROM` | — / `587` / — / — / `true` / — | SMTP settings for `EMAIL_BACKEND=smtp` (port 465 = implicit TLS) |
 | `LOGIN_RATE_LIMIT_ATTEMPTS` / `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `10` / `900` | Login attempts allowed per client IP + email in the sliding window (in-process; use Redis for multi-instance) |
+| `TRUST_PROXY_HEADERS` | `false` | Honour `X-Forwarded-For` when identifying the caller. Enable only behind a reverse proxy that overwrites the header — otherwise callers can rotate it to evade the throttle |
+| `REDIS_URL` | *(empty)* | Enables the shared OCR queue and the shared login limiter. Empty = single-process behaviour |
+| `QUEUE_NAME` | `einvoice:ocr` | Queue the API writes to and the worker reads; both must match |
+| `JOB_TIMEOUT_SECONDS` | `1800` | Give up on an OCR job after this long |
+| `OCR_MAX_CONCURRENT_JOBS` | `2` | OCR jobs per process. CPU-bound — past the core count this only adds contention |
+| `STORAGE_BACKEND` | `local` | `local` (UPLOAD_DIR) or `s3`. Must be `s3` once the API and worker are separate containers |
+| `S3_BUCKET` / `S3_ENDPOINT_URL` / `S3_REGION` / `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` / `S3_PREFIX` | — | S3-compatible storage. Leave the endpoint empty for real AWS; set it for MinIO, R2 or Spaces |
 | `UPLOAD_DIR` | `uploads` | Where OCR uploads are stored (`<owner id>/<uuid>.<ext>`); gitignored |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./einvoice.db` | SQLAlchemy async URL |
 | `ALLOWED_ORIGINS` | localhost/127.0.0.1 on 5173, 5174, 3000 | CORS origins (comma-separated) |
@@ -406,6 +737,59 @@ pytest -q
 
 ---
 
+## Scaling out
+
+Three things are per-process by default. That is correct for one API worker and wrong for two, so each
+has a shared implementation that switches on by configuration — no code changes:
+
+| Concern | Single process (default) | Shared |
+|---|---|---|
+| OCR jobs | FastAPI background task; a restart abandons them | `REDIS_URL` → durable arq queue, any worker picks it up |
+| Uploads | `UPLOAD_DIR` on local disk | `STORAGE_BACKEND=s3` → AWS S3, MinIO, R2, Spaces |
+| Login throttle | in-memory, per worker | `REDIS_URL` → one sliding window for the whole fleet |
+
+```bash
+# API and OCR worker are separate processes reading the same queue
+uvicorn app.main:app
+arq app.worker.WorkerSettings
+```
+
+`docker compose up --build` brings up the whole shape — PostgreSQL, Redis, MinIO, the API and a worker.
+Add capacity for a document backlog without touching web capacity:
+
+```bash
+docker compose up -d --scale worker=3
+```
+
+**Why the queue matters.** With `REDIS_URL` set, `POST /documents/` writes a row, pushes an id and
+returns; the API holds no part of the parse. It can be restarted or redeployed mid-document and the job
+is still there. Without it the job lives in the API process, and startup releases anything left
+`pending` as retryable — recovery, not durability.
+
+**Why storage matters.** The worker is a different container from the API. On local disk it cannot read
+the file the API just wrote, so `STORAGE_BACKEND=s3` is not optional once the two are split.
+
+**What travels on the queue** is a document id, a workspace id and plain JSON settings — never an ORM
+object or a dataclass. The worker reloads everything else from the database and storage, which is what
+lets it run a different release from the API without deserialisation surprises.
+
+## Known limitations
+
+Honest about what this is not, so nobody discovers it in production:
+
+- **The single-process defaults are still the defaults.** Without `REDIS_URL` and `STORAGE_BACKEND=s3`,
+  OCR jobs die with the API process, uploads are visible only to the replica that wrote them, and the
+  login limiter counts per worker. See [Scaling out](#scaling-out) — the code supports both; the
+  configuration decides.
+- **Job retries are shallow.** arq retries a failed parse once. That covers a worker restart, not a
+  poisonous document, which lands in `failed` for a human to retry from `/documents`.
+- **The extraction corpus is one document.** `eval/golden/` holds a single invoice, and it is a redacted
+  dummy whose own arithmetic does not reconcile. A macro F1 of 1.000 on n=1 is a regression guard, not a
+  quality claim — add real invoices with different table layouts to make the number mean something.
+- **SQLite stores `NUMERIC` as a float.** The arithmetic is exact `Decimal` end to end, but exact
+  *storage* needs PostgreSQL, which is what `docker-compose.yml` runs.
+- **No metrics or tracing.** Structured logs with a request id are the whole observability story.
+
 ## Notes
 
 - **OneDrive.** Keep the virtual environment outside any cloud-synced folder. OneDrive turns installed
@@ -415,8 +799,10 @@ pytest -q
 - **PaddlePaddle 3.3 + oneDNN.** CPU inference fails with
   `ConvertPirAttribute2RuntimeAttribute not support pir::ArrayAttribute` when oneDNN is enabled;
   the engine disables it by default.
-- **IRP submission** itself (GSP authentication, signing, QR generation) is out of scope: generate the
-  payload here, submit through your GSP, record the response with `/irn`.
+- **IRP submission** is implemented — see [Filing with the IRP](#filing-with-the-irp) — but the NIC client
+  has only ever been driven against a fake transport that performs the real crypto, never a live portal.
+  Run it against the NIC sandbox with your own credentials before pointing a real GSTIN at it. The default
+  `IRP_BACKEND=mock` files nothing with the government.
 
 ## License
 

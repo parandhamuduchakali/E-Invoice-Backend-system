@@ -12,6 +12,7 @@ Implements the format rules from the GST e-invoice schema (INV-01):
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import date
 
@@ -205,3 +206,43 @@ def to_irp_date(iso_date: str) -> str:
 def yes_no(flag: bool) -> str:
     """Renders a boolean as the schema's ``"Y"`` / ``"N"`` string."""
     return "Y" if flag else "N"
+
+
+def financial_year(iso_date: str) -> str:
+    """The Indian financial year an invoice date falls in, as ``YYYY-YY``.
+
+    The year runs 1 April to 31 March, so 2026-03-31 is ``2025-26`` and
+    2026-04-01 is ``2026-27``.  The IRP uses this string as one of the four
+    inputs to the IRN hash.
+
+    Args:
+        iso_date: Issue date in ``YYYY-MM-DD`` form.
+
+    Returns:
+        The financial year, e.g. ``"2026-27"``.
+    """
+    parsed = date.fromisoformat(iso_date)
+    start = parsed.year if parsed.month >= 4 else parsed.year - 1
+    return f"{start}-{str(start + 1)[-2:]}"
+
+
+def compute_irn(supplier_gstin: str, fin_year: str, document_type: str, document_number: str) -> str:
+    """The IRN the IRP will assign to a document, computed locally.
+
+    The IRN is not issued arbitrarily: it is the SHA-256 of the supplier's
+    GSTIN, the financial year, the document type and the document number,
+    concatenated.  Computing it here has two uses — the mock IRP can return a
+    realistic value, and after a ``2150 Duplicate IRN`` rejection the real IRN
+    can be derived and looked up instead of being lost.
+
+    Args:
+        supplier_gstin: The seller's 15-character GSTIN.
+        fin_year: Financial year as ``YYYY-YY`` (see :func:`financial_year`).
+        document_type: ``INV`` / ``CRN`` / ``DBN``.
+        document_number: The invoice number as sent to the IRP.
+
+    Returns:
+        A 64-character lowercase hex string.
+    """
+    material = f"{supplier_gstin}{fin_year}{document_type}{document_number}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()

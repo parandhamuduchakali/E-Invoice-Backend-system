@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.exceptions import (
+    BadRequestError,
     BusinessRuleError,
     ConflictError,
     NotFoundError,
@@ -40,6 +42,9 @@ from app.services import einvoice_service
 
 logger = logging.getLogger(__name__)
 
+_ZERO = Decimal("0.00")
+_HUNDRED = Decimal("100")
+
 _IMMUTABLE_STATUSES = {InvoiceStatus.PAID, InvoiceStatus.CANCELLED}
 
 # Fields that may still change after an IRN has been issued.
@@ -53,19 +58,39 @@ _POST_IRN_EDITABLE_FIELDS = {"status", "notes", "terms"}
 class ItemPricing:
     """Computed monetary values for one line item."""
 
-    amount: float
-    taxable_value: float
+    amount: Decimal
+    taxable_value: Decimal
     gst_rate: float
-    igst_amount: float
-    cgst_amount: float
-    sgst_amount: float
-    total_amount: float
+    igst_amount: Decimal
+    cgst_amount: Decimal
+    sgst_amount: Decimal
+    total_amount: Decimal
+
+
+def to_money(value: Decimal | float | int | str) -> Decimal:
+    """Converts an inbound number to an exact 2-decimal amount.
+
+    Floats arrive from JSON, so they are routed through ``str`` first:
+    ``Decimal(0.1)`` is 0.1000000000000000055511151231257827, while
+    ``Decimal(str(0.1))`` is exactly ``0.1``.
+    """
+    return quantise(value if isinstance(value, Decimal) else Decimal(str(value)))
+
+
+def quantise(value: Decimal, places: str = "0.01") -> Decimal:
+    """Rounds to ``places`` half-up — the convention Indian invoices are cast in.
+
+    Python's built-in :func:`round` is banker's rounding, which sends 0.005 to
+    the *even* neighbour; a printed invoice and the frontend's live preview
+    both round half away from zero, so the three would disagree by a paisa.
+    """
+    return value.quantize(Decimal(places), rounding=ROUND_HALF_UP)
 
 
 def price_item(
-    quantity: float,
-    unit_price: float,
-    discount: float,
+    quantity: Decimal | float,
+    unit_price: Decimal | float,
+    discount: Decimal | float,
     gst_rate: float | None,
     default_rate: float,
     intra_state: bool,
@@ -81,18 +106,19 @@ def price_item(
         intra_state: True to split tax into CGST + SGST, False for IGST.
 
     Returns:
-        An :class:`ItemPricing` with all values rounded to 2 decimals.
+        An :class:`ItemPricing` with all values as exact 2-decimal amounts.
     """
     rate = gst_rate if gst_rate is not None else default_rate
-    amount = round(quantity * unit_price, 2)
-    taxable = round(amount - discount, 2)
-    tax = round(taxable * rate / 100, 2)
+    qty = quantity if isinstance(quantity, Decimal) else Decimal(str(quantity))
+    amount = quantise(qty * to_money(unit_price))
+    taxable = amount - to_money(discount)
+    tax = quantise(taxable * Decimal(str(rate)) / _HUNDRED)
 
     if intra_state:
-        half = round(tax / 2, 2)
-        cgst, sgst, igst = half, round(tax - half, 2), 0.0
+        half = quantise(tax / 2)
+        cgst, sgst, igst = half, tax - half, _ZERO
     else:
-        cgst, sgst, igst = 0.0, 0.0, tax
+        cgst, sgst, igst = _ZERO, _ZERO, tax
 
     return ItemPricing(
         amount=amount,
@@ -101,20 +127,24 @@ def price_item(
         igst_amount=igst,
         cgst_amount=cgst,
         sgst_amount=sgst,
-        total_amount=round(taxable + tax, 2),
+        total_amount=taxable + tax,
     )
 
 
 def _build_line_item(item: LineItemRequest) -> LineItem:
-    """Creates an unpriced ORM line item from a request payload."""
+    """Creates an unpriced ORM line item from a request payload.
+
+    Quantities and amounts arrive as JSON numbers and become exact decimals
+    here, so no float ever reaches a monetary column.
+    """
     return LineItem(
         description=item.description,
         hsn_code=item.hsn_code,
         is_service=item.is_service,
         unit=item.unit,
-        quantity=item.quantity,
-        unit_price=item.unit_price,
-        discount=item.discount,
+        quantity=quantise(Decimal(str(item.quantity)), "0.001"),
+        unit_price=to_money(item.unit_price),
+        discount=to_money(item.discount),
         gst_rate=item.gst_rate,
     )
 
@@ -133,7 +163,7 @@ def recompute_invoice(invoice: Invoice, seller: User, client: Client) -> None:
     place_of_supply = einvoice_service.resolve_place_of_supply(invoice, client)
     intra = einvoice_service.is_intra_state(invoice, seller, place_of_supply)
 
-    subtotal = taxable_total = igst = cgst = sgst = 0.0
+    subtotal = taxable_total = igst = cgst = sgst = _ZERO
     for item in invoice.line_items:
         pricing = price_item(
             item.quantity, item.unit_price, item.discount, item.gst_rate,
@@ -153,12 +183,13 @@ def recompute_invoice(invoice: Invoice, seller: User, client: Client) -> None:
         sgst += pricing.sgst_amount
 
     invoice.place_of_supply = place_of_supply
-    invoice.subtotal = round(subtotal, 2)
-    invoice.igst_amount = round(igst, 2)
-    invoice.cgst_amount = round(cgst, 2)
-    invoice.sgst_amount = round(sgst, 2)
-    invoice.tax_amount = round(igst + cgst + sgst, 2)
-    invoice.total = round(taxable_total + invoice.tax_amount - invoice.discount, 2)
+    invoice.subtotal = quantise(subtotal)
+    invoice.igst_amount = quantise(igst)
+    invoice.cgst_amount = quantise(cgst)
+    invoice.sgst_amount = quantise(sgst)
+    invoice.tax_amount = quantise(igst + cgst + sgst)
+    invoice.discount = to_money(invoice.discount)
+    invoice.total = quantise(taxable_total + invoice.tax_amount - invoice.discount)
 
 
 # ── Private helpers ────────────────────────────────────────────────────────
@@ -171,6 +202,11 @@ async def _generate_invoice_number(db: AsyncSession, owner_id: int) -> str:
     the 16-character GST limit).  The sequence is per owner and per year and
     is derived from the highest existing number rather than a row count so
     that deleted invoices never cause a number to be reused.
+
+    Ordering is by *length first*, then lexically.  Sorting the padded numbers
+    as plain strings breaks once the sequence outgrows its padding: with
+    ``INV-2025-10000`` on file, ``INV-2025-9999`` still sorts highest, so every
+    later create would regenerate 10000 and collide forever.
 
     Args:
         db: Active database session.
@@ -185,7 +221,7 @@ async def _generate_invoice_number(db: AsyncSession, owner_id: int) -> str:
     result = await db.execute(
         select(Invoice.invoice_number)
         .where(Invoice.owner_id == owner_id, Invoice.invoice_number.like(f"{prefix}%"))
-        .order_by(Invoice.invoice_number.desc())
+        .order_by(func.length(Invoice.invoice_number).desc(), Invoice.invoice_number.desc())
         .limit(1)
     )
     last_number: str | None = result.scalar_one_or_none()
@@ -197,6 +233,23 @@ async def _generate_invoice_number(db: AsyncSession, owner_id: int) -> str:
             next_seq = int(suffix) + 1
 
     return f"{prefix}{next_seq:04d}"
+
+
+def parse_status(value: str) -> InvoiceStatus:
+    """Resolves a ``?status=`` filter value, case-insensitively.
+
+    Handing an unknown string straight to the query makes SQLAlchemy raise a
+    ``LookupError`` while binding the parameter, which surfaces as a 500; a
+    filter the caller mistyped is a bad request, not a server fault.
+
+    Raises:
+        BadRequestError: When the value is not an invoice status.
+    """
+    try:
+        return InvoiceStatus(value.strip().lower())
+    except ValueError as exc:
+        allowed = ", ".join(s.value for s in InvoiceStatus)
+        raise BadRequestError(f"'{value}' is not a valid status. Use one of: {allowed}.") from exc
 
 
 def _normalise_source_reference(value: str | None) -> str | None:
@@ -255,7 +308,7 @@ async def _get_user(db: AsyncSession, user_id: int) -> User:
     return user
 
 
-async def _get_owned_invoice(
+async def get_owned_invoice(
     db: AsyncSession, invoice_id: int, owner_id: int
 ) -> Invoice:
     """Fetches an invoice with line items, owner, and client, and verifies ownership.
@@ -283,7 +336,7 @@ async def _get_owned_invoice(
     return invoice
 
 
-async def _reload(db: AsyncSession, invoice_id: int) -> Invoice:
+async def reload_invoice(db: AsyncSession, invoice_id: int) -> Invoice:
     """Re-reads an invoice with its line items after a flush."""
     result = await db.execute(
         select(Invoice)
@@ -293,13 +346,40 @@ async def _reload(db: AsyncSession, invoice_id: int) -> Invoice:
     return result.scalar_one()
 
 
-async def refresh_overdue(db: AsyncSession, owner_id: int) -> int:
+_overdue_swept: dict[int, str] = {}
+"""owner id → the date its overdue sweep last ran (see :func:`refresh_overdue`)."""
+
+
+def reset_overdue_cache() -> None:
+    """Forgets which owners have been swept today (tests reuse owner ids)."""
+    _overdue_swept.clear()
+
+
+async def refresh_overdue(db: AsyncSession, owner_id: int, force: bool = False) -> int:
     """Marks ``sent`` invoices whose due date has passed as ``overdue``.
 
     Called before listing and before computing dashboard stats so both views
-    reflect today's state without a scheduler.  Returns the number updated.
+    reflect today's state without a scheduler.  The result can only change
+    when the date does, so the sweep runs at most once per owner per day and
+    every other read stays a pure read — a GET that writes on every call
+    cannot be served from a replica and serialises concurrent readers.
+
+    In-process state: with several workers each runs the sweep once a day,
+    which is harmless because the UPDATE is idempotent.  A scheduled job is
+    still the better answer for a large deployment.
+
+    Args:
+        db: Active database session.
+        owner_id: Workspace whose invoices to sweep.
+        force: Run even if this owner was already swept today.
+
+    Returns:
+        The number of invoices moved to ``overdue``.
     """
     today = date.today().isoformat()
+    if not force and _overdue_swept.get(owner_id) == today:
+        return 0
+    _overdue_swept[owner_id] = today
     result = await db.execute(
         update(Invoice)
         .where(Invoice.owner_id == owner_id, Invoice.status == InvoiceStatus.SENT, Invoice.due_date < today)
@@ -392,7 +472,7 @@ async def create_invoice(
 
         await document_service.link_invoice(db, payload.document_id, owner_id, invoice)
 
-    fresh = await _reload(db, invoice.id)
+    fresh = await reload_invoice(db, invoice.id)
     logger.info("Invoice id=%d (%s) created.", fresh.id, fresh.invoice_number)
     return InvoiceResponse.model_validate(fresh)
 
@@ -425,7 +505,7 @@ async def list_invoices(
     query = select(Invoice).where(Invoice.owner_id == owner_id)
 
     if status:
-        query = query.where(Invoice.status == status)
+        query = query.where(Invoice.status == parse_status(status))
     if client_id is not None:
         query = query.where(Invoice.client_id == client_id)
     if search:
@@ -459,7 +539,7 @@ async def get_invoice(
         NotFoundError: When the invoice does not exist.
         PermissionDeniedError: When the invoice belongs to another user.
     """
-    invoice = await _get_owned_invoice(db, invoice_id, owner_id)
+    invoice = await get_owned_invoice(db, invoice_id, owner_id)
     return InvoiceResponse.model_validate(invoice)
 
 
@@ -480,7 +560,7 @@ async def update_invoice(
         PermissionDeniedError: When the invoice belongs to another user.
         BusinessRuleError: When the invoice status or IRN prevents modification.
     """
-    invoice = await _get_owned_invoice(db, invoice_id, owner_id)
+    invoice = await get_owned_invoice(db, invoice_id, owner_id)
 
     if invoice.status in _IMMUTABLE_STATUSES:
         raise BusinessRuleError(
@@ -533,10 +613,14 @@ async def update_invoice(
     for field, value in update_data.items():
         setattr(invoice, field, value)
 
-    recompute_invoice(invoice, invoice.owner, invoice.client)
+    # An IRN-locked invoice only accepts status/notes/terms, none of which feed
+    # the totals — and recomputing would silently restate a document already
+    # filed with the IRP if the client's state code has changed since.
+    if not invoice.irn:
+        recompute_invoice(invoice, invoice.owner, invoice.client)
     await db.flush()
 
-    fresh = await _reload(db, invoice.id)
+    fresh = await reload_invoice(db, invoice.id)
     logger.info("Invoice id=%d updated by user id=%d.", invoice_id, owner_id)
     return InvoiceResponse.model_validate(fresh)
 
@@ -553,7 +637,7 @@ async def delete_invoice(
         PermissionDeniedError: When the invoice belongs to another user.
         BusinessRuleError: When the invoice is paid or has an IRN.
     """
-    invoice = await _get_owned_invoice(db, invoice_id, owner_id)
+    invoice = await get_owned_invoice(db, invoice_id, owner_id)
 
     if invoice.status == InvoiceStatus.PAID:
         raise BusinessRuleError(
@@ -581,7 +665,7 @@ async def check_einvoice_readiness(
         NotFoundError: When the invoice does not exist.
         PermissionDeniedError: When the invoice belongs to another user.
     """
-    invoice = await _get_owned_invoice(db, invoice_id, owner_id)
+    invoice = await get_owned_invoice(db, invoice_id, owner_id)
     errors = einvoice_service.readiness_errors(invoice, invoice.owner, invoice.client)
     return EInvoiceReadinessResponse(ready=not errors, errors=errors)
 
@@ -596,7 +680,7 @@ async def get_einvoice_payload(
         PermissionDeniedError: When the invoice belongs to another user.
         BusinessRuleError: When mandatory GST fields are missing.
     """
-    invoice = await _get_owned_invoice(db, invoice_id, owner_id)
+    invoice = await get_owned_invoice(db, invoice_id, owner_id)
     errors = einvoice_service.readiness_errors(invoice, invoice.owner, invoice.client)
     if errors:
         raise BusinessRuleError(
@@ -619,7 +703,7 @@ async def record_irn(
         BusinessRuleError: When the invoice is not ready or already registered.
         ConflictError: When the IRN is already recorded on another invoice.
     """
-    invoice = await _get_owned_invoice(db, invoice_id, owner_id)
+    invoice = await get_owned_invoice(db, invoice_id, owner_id)
 
     errors = einvoice_service.readiness_errors(invoice, invoice.owner, invoice.client)
     if errors:
@@ -638,7 +722,7 @@ async def record_irn(
         await db.rollback()
         raise ConflictError(f"IRN '{payload.irn}' is already recorded on another invoice.")
 
-    fresh = await _reload(db, invoice.id)
+    fresh = await reload_invoice(db, invoice.id)
     logger.info("Invoice id=%d registered with IRN %s.", invoice_id, payload.irn)
     return InvoiceResponse.model_validate(fresh)
 
@@ -661,7 +745,7 @@ async def get_dashboard_stats(
     await refresh_overdue(db, owner_id)
 
     query = (
-        select(Invoice.status, func.count(Invoice.id), func.coalesce(func.sum(Invoice.total), 0.0))
+        select(Invoice.status, func.count(Invoice.id), func.coalesce(func.sum(Invoice.total), _ZERO))
         .where(Invoice.owner_id == owner_id)
         .group_by(Invoice.status)
     )

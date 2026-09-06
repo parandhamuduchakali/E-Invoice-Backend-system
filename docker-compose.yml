@@ -1,0 +1,131 @@
+# Local production-shaped stack: PostgreSQL instead of the SQLite dev file (so
+# money columns get real NUMERIC storage), Redis for the shared job queue and
+# rate limiter, MinIO for shared object storage, and a separate OCR worker.
+#
+#   export SECRET_KEY=$(python -c "import secrets;print(secrets.token_urlsafe(48))")
+#   docker compose up --build
+#
+# The api and worker containers share nothing but Redis, Postgres and MinIO —
+# which is the point: scale `worker` to soak up a document backlog without
+# touching web capacity, and either can restart without losing a job.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: einvoice
+      POSTGRES_PASSWORD: einvoice
+      POSTGRES_DB: einvoice
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U einvoice"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    # appendonly keeps queued jobs across a restart; without it a Redis blip
+    # silently drops every document waiting to be processed.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: einvoice
+      MINIO_ROOT_PASSWORD: einvoice-secret
+    volumes:
+      - minio-data:/data
+    ports:
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Creates the bucket once, then exits.
+  minio-init:
+    image: minio/mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      sh -c "mc alias set local http://minio:9000 einvoice einvoice-secret &&
+             mc mb --ignore-existing local/einvoice-documents"
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      # asyncpg, not psycopg: the app uses an async engine throughout.
+      DATABASE_URL: postgresql+asyncpg://einvoice:einvoice@db:5432/einvoice
+      ENVIRONMENT: production
+      # Generated per run so the container never starts on the repo's public
+      # development key, which the app refuses outside development anyway.
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY, e.g. export SECRET_KEY=$(python -c "import secrets;print(secrets.token_urlsafe(48))")}
+      ALLOWED_HOSTS: localhost,127.0.0.1
+      ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      LOG_FORMAT: json
+      # Behind compose there is no trusted proxy rewriting this header.
+      TRUST_PROXY_HEADERS: "false"
+      # Shared queue + rate limiter: with this set the API only enqueues, and
+      # login attempts are counted once for the whole fleet rather than per worker.
+      REDIS_URL: redis://redis:6379/0
+      # Shared storage: the worker runs in a different container and has to be
+      # able to read what the API just stored.
+      STORAGE_BACKEND: s3
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_BUCKET: einvoice-documents
+      S3_ACCESS_KEY_ID: einvoice
+      S3_SECRET_ACCESS_KEY: einvoice-secret
+      S3_REGION: us-east-1
+    ports:
+      - "8000:8000"
+    volumes:
+      # PaddleOCR downloads ~20 MB of weights on first use; keep them.
+      - models:/home/einvoice/.paddlex
+
+  # OCR runs here, not in the API. Scale with: docker compose up -d --scale worker=3
+  worker:
+    build: .
+    command: ["arq", "app.worker.WorkerSettings"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql+asyncpg://einvoice:einvoice@db:5432/einvoice
+      ENVIRONMENT: production
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY, e.g. export SECRET_KEY=$(python -c "import secrets;print(secrets.token_urlsafe(48))")}
+      LOG_FORMAT: json
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_BACKEND: s3
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_BUCKET: einvoice-documents
+      S3_ACCESS_KEY_ID: einvoice
+      S3_SECRET_ACCESS_KEY: einvoice-secret
+      S3_REGION: us-east-1
+    volumes:
+      - models:/home/einvoice/.paddlex
+
+volumes:
+  db-data:
+  redis-data:
+  minio-data:
+  models:

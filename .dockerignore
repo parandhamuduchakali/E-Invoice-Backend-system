@@ -1,0 +1,21 @@
+# Keep the build context small and secrets out of the image.
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.git/
+.gitignore
+
+# Never bake these in: real secrets, the dev database, uploaded documents,
+# and the OCR recordings are all either sensitive or environment-specific.
+.env
+*.db
+*.sqlite3
+uploads/
+logs/
+s_data/
+
+# Tests are not needed at runtime; CI runs them from the checkout.
+tests/

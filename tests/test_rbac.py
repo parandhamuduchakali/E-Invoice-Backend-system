@@ -201,9 +201,20 @@ async def test_password_change_reset_and_workspace_profile(client: AsyncClient) 
     url = "/api/v1/users/me/password"
     assert (await client.post(url, json={"current_password": "nope-nope", "new_password": "brandnewpass1"}, headers=eng_h)).status_code == 401
     assert (await client.post(url, json={"current_password": "securepassword123", "new_password": "securepassword123"}, headers=eng_h)).status_code == 422
-    assert (await client.post(url, json={"current_password": "securepassword123", "new_password": "brandnewpass1"}, headers=eng_h)).status_code == 204
+    changed = await client.post(url, json={"current_password": "securepassword123", "new_password": "brandnewpass1"}, headers=eng_h)
+    assert changed.status_code == 200, changed.text
     assert (await client.post("/api/v1/auth/login", json={"email": "eng@example.com", "password": "securepassword123"})).status_code == 401
     await login(client, "eng@example.com", "brandnewpass1")
+
+    # Changing your own password signs out every session that existed before —
+    # including the one that made the change — and hands back a fresh pair so
+    # the current device stays signed in.
+    fresh = changed.json()
+    assert (await client.get("/api/v1/auth/me", headers=eng_h)).status_code == 401
+    assert (
+        await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {fresh['access_token']}"})
+    ).status_code == 200
+    eng_h = {"Authorization": f"Bearer {fresh['access_token']}"}
 
     # Manager resets a member's password.
     assert (await client.patch(f"{USERS_URL}{eng['id']}", json={"password": "resetpass123"}, headers=manager)).status_code == 200

@@ -14,6 +14,7 @@ from httpx import AsyncClient
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.core.ocr_engine import OcrLine, get_ocr_engine
 from app.core.rate_limit import login_limiter
 from app.main import app
@@ -85,24 +86,69 @@ async def make_invoice(ac: AsyncClient, headers: dict[str, str], **overrides: ob
 # ── Refresh tokens ─────────────────────────────────────────────────────────
 
 
-async def test_login_returns_refresh_token_and_refresh_rotates_pair(client: AsyncClient) -> None:
+COOKIE = get_settings().refresh_cookie_name
+
+
+async def test_login_puts_the_refresh_token_in_a_cookie_not_the_body(client: AsyncClient) -> None:
+    """The refresh token must be unreachable from page scripts.
+
+    An XSS bug that can read a seven-day refresh token is account takeover; the
+    same bug against an in-memory access token is a thirty-minute nuisance.
+    """
     await client.post(f"{AUTH}/register", json={"email": "a@x.com", "full_name": "A", "password": PASSWORD})
     login = await client.post(f"{AUTH}/login", json={"email": "a@x.com", "password": PASSWORD})
     body = login.json()
-    assert body["refresh_token"] and body["refresh_expires_in"] > body["expires_in"]
 
-    refreshed = await client.post(f"{AUTH}/refresh", json={"refresh_token": body["refresh_token"]})
+    assert body["access_token"]
+    assert body["refresh_token"] is None  # cookie only, by default
+    assert body["refresh_expires_in"] > body["expires_in"]
+
+    set_cookie = login.headers["set-cookie"]
+    assert COOKIE in set_cookie
+    assert "httponly" in set_cookie.lower()
+    assert f"path={get_settings().refresh_cookie_path}" in set_cookie.lower()
+    assert "samesite=lax" in set_cookie.lower()
+    assert client.cookies.get(COOKIE, path=get_settings().refresh_cookie_path)
+
+
+async def test_refresh_uses_the_cookie_and_re_sets_it(client: AsyncClient) -> None:
+    await client.post(f"{AUTH}/register", json={"email": "a@x.com", "full_name": "A", "password": PASSWORD})
+    await client.post(f"{AUTH}/login", json={"email": "a@x.com", "password": PASSWORD})
+
+    # No body at all: exactly what the browser sends.
+    refreshed = await client.post(f"{AUTH}/refresh")
     assert refreshed.status_code == 200, refreshed.text
     new = refreshed.json()
-    assert new["access_token"] and new["refresh_token"]
+    assert new["access_token"] and new["refresh_token"] is None
+    # A fresh cookie is issued with a fresh expiry. Its value can be byte
+    # identical to the previous one when both are minted in the same second —
+    # ``iat``/``exp`` have second resolution and nothing else in the payload
+    # varies — so assert the cookie was re-sent rather than that it changed.
+    assert COOKIE in refreshed.headers["set-cookie"]
+    assert client.cookies.get(COOKIE, path=get_settings().refresh_cookie_path)
 
     me = await client.get(f"{AUTH}/me", headers={"Authorization": f"Bearer {new['access_token']}"})
     assert me.status_code == 200 and me.json()["email"] == "a@x.com"
 
 
+async def test_refresh_without_any_token_is_401(client: AsyncClient) -> None:
+    assert (await client.post(f"{AUTH}/refresh")).status_code == 401
+
+
+async def test_logout_clears_the_refresh_cookie(client: AsyncClient) -> None:
+    await client.post(f"{AUTH}/register", json={"email": "a@x.com", "full_name": "A", "password": PASSWORD})
+    await client.post(f"{AUTH}/login", json={"email": "a@x.com", "password": PASSWORD})
+
+    out = await client.post(f"{AUTH}/logout")
+    assert out.status_code == 204
+    assert not client.cookies.get(COOKIE, path=get_settings().refresh_cookie_path)
+    assert (await client.post(f"{AUTH}/refresh")).status_code == 401
+
+
 async def test_refresh_rejects_access_token_and_garbage(client: AsyncClient) -> None:
     await client.post(f"{AUTH}/register", json={"email": "a@x.com", "full_name": "A", "password": PASSWORD})
     login = (await client.post(f"{AUTH}/login", json={"email": "a@x.com", "password": PASSWORD})).json()
+    client.cookies.clear()  # an API client presenting the token itself
 
     wrong_type = await client.post(f"{AUTH}/refresh", json={"refresh_token": login["access_token"]})
     assert wrong_type.status_code == 401
@@ -116,11 +162,11 @@ async def test_refresh_denied_for_deactivated_member(client: AsyncClient) -> Non
         USERS, json={"email": "m@x.com", "full_name": "M", "password": PASSWORD, "role": "engineer"}, headers=admin
     )
     assert created.status_code == 201, created.text
-    tokens = (await client.post(f"{AUTH}/login", json={"email": "m@x.com", "password": PASSWORD})).json()
+    await client.post(f"{AUTH}/login", json={"email": "m@x.com", "password": PASSWORD})
 
     off = await client.patch(f"{USERS}{created.json()['id']}", json={"is_active": False}, headers=admin)
     assert off.status_code == 200
-    denied = await client.post(f"{AUTH}/refresh", json={"refresh_token": tokens["refresh_token"]})
+    denied = await client.post(f"{AUTH}/refresh")
     assert denied.status_code == 401
 
 
