@@ -2,7 +2,7 @@
 
 Import these in endpoint modules via ``Depends()``:
 
-    from app.core.dependencies import get_current_user, require_admin
+    from app.core.dependencies import get_current_user
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import decode_access_token
 from app.database import get_db
-from app.exceptions import AuthenticationError, PermissionDeniedError
+from app.exceptions import AuthenticationError, InvalidTokenError
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -63,21 +63,8 @@ async def get_current_user(
     if not user.is_active:
         raise AuthenticationError("User account has been deactivated.")
 
+    if payload.get("ver", 0) != (user.token_version or 0):
+        raise InvalidTokenError("Session was revoked by a password reset. Please sign in again.")
+
     return user
 
-
-async def require_admin(current_user: User = Depends(get_current_user)) -> User:
-    """Extends :func:`get_current_user` with an admin-only guard.
-
-    Args:
-        current_user: The authenticated user resolved by ``get_current_user``.
-
-    Returns:
-        The same user if they have admin privileges.
-
-    Raises:
-        PermissionDeniedError: When the user is not an admin.
-    """
-    if not current_user.is_admin:
-        raise PermissionDeniedError("Admin privileges required.")
-    return current_user

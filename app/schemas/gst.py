@@ -1,0 +1,162 @@
+"""Pydantic schemas and reusable validators for GST e-invoice fields."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.core import gst
+
+# ── Reusable validators ────────────────────────────────────────────────────
+
+
+def optional_gstin(value: str | None) -> str | None:
+    """Validates an optional GSTIN, returning it normalised or None."""
+    if value is None or value.strip() == "":
+        return None
+    return gst.validate_gstin(value)
+
+
+def optional_state_code(value: str | None) -> str | None:
+    """Validates an optional 2-digit GST state code."""
+    if value is None or value.strip() == "":
+        return None
+    return gst.validate_state_code(value)
+
+
+def optional_pincode(value: str | None) -> str | None:
+    """Validates an optional 6-digit pincode."""
+    if value is None or value.strip() == "":
+        return None
+    return gst.validate_pincode(value)
+
+
+def check_gstin_matches_state(gstin: str | None, state_code: str | None) -> None:
+    """Raises ValueError when a GSTIN's embedded state code differs from ``state_code``."""
+    if gstin and state_code and gst.gstin_state_code(gstin) != state_code:
+        raise ValueError(
+            f"GSTIN state code '{gst.gstin_state_code(gstin)}' does not match "
+            f"state_code '{state_code}'."
+        )
+
+
+# ── Party blocks ───────────────────────────────────────────────────────────
+
+
+class DispatchDetails(BaseModel):
+    """``DispDtls`` — where goods are dispatched from, when not the seller address.
+
+    Attributes:
+        name: Dispatching entity name (``Nm``).
+        address1: Building / street (``Addr1``).
+        address2: Additional address line (``Addr2``).
+        location: City or place (``Loc``).
+        pincode: 6-digit pincode (``Pin``).
+        state_code: 2-digit GST state code (``Stcd``).
+    """
+
+    name: str = Field(min_length=3, max_length=gst.MAX_LEGAL_NAME_LENGTH)
+    address1: str = Field(min_length=1, max_length=gst.MAX_ADDRESS_LENGTH)
+    address2: str | None = Field(default=None, max_length=gst.MAX_ADDRESS_LENGTH)
+    location: str = Field(min_length=1, max_length=gst.MAX_LOCATION_LENGTH)
+    pincode: str
+    state_code: str
+
+    @field_validator("pincode")
+    @classmethod
+    def _pincode(cls, v: str) -> str:
+        return gst.validate_pincode(v)
+
+    @field_validator("state_code")
+    @classmethod
+    def _state(cls, v: str) -> str:
+        return gst.validate_state_code(v)
+
+
+class ShipToDetails(BaseModel):
+    """``ShipDtls`` — where goods are shipped to, when not the buyer address.
+
+    Attributes:
+        gstin: Consignee GSTIN (optional).
+        legal_name: Consignee legal name (``LglNm``).
+        trade_name: Consignee trade name (``TrdNm``).
+        address1: Building / street (``Addr1``).
+        address2: Additional address line (``Addr2``).
+        location: City or place (``Loc``).
+        pincode: 6-digit pincode (``Pin``).
+        state_code: 2-digit GST state code (``Stcd``).
+    """
+
+    gstin: str | None = None
+    legal_name: str = Field(min_length=3, max_length=gst.MAX_LEGAL_NAME_LENGTH)
+    trade_name: str | None = Field(default=None, max_length=gst.MAX_LEGAL_NAME_LENGTH)
+    address1: str = Field(min_length=1, max_length=gst.MAX_ADDRESS_LENGTH)
+    address2: str | None = Field(default=None, max_length=gst.MAX_ADDRESS_LENGTH)
+    location: str = Field(min_length=1, max_length=gst.MAX_LOCATION_LENGTH)
+    pincode: str
+    state_code: str
+
+    @field_validator("gstin")
+    @classmethod
+    def _gstin(cls, v: str | None) -> str | None:
+        return optional_gstin(v)
+
+    @field_validator("pincode")
+    @classmethod
+    def _pincode(cls, v: str) -> str:
+        return gst.validate_pincode(v)
+
+    @field_validator("state_code")
+    @classmethod
+    def _state(cls, v: str) -> str:
+        return gst.validate_state_code(v)
+
+    @model_validator(mode="after")
+    def _gstin_matches_state(self) -> ShipToDetails:
+        check_gstin_matches_state(self.gstin, self.state_code)
+        return self
+
+
+# ── IRP interaction ────────────────────────────────────────────────────────
+
+
+class IrnRecordRequest(BaseModel):
+    """Payload for recording the IRP's response after e-invoice registration.
+
+    Attributes:
+        irn: 64-character Invoice Reference Number.
+        ack_no: Acknowledgement number issued by the IRP.
+        ack_date: Acknowledgement timestamp as returned by the IRP.
+        signed_qr_code: Signed QR code string (JWT) returned by the IRP.
+    """
+
+    irn: str = Field(min_length=gst.IRN_LENGTH, max_length=gst.IRN_LENGTH)
+    ack_no: str = Field(min_length=1, max_length=50)
+    ack_date: str = Field(min_length=1, max_length=30)
+    signed_qr_code: str | None = None
+
+    @field_validator("irn")
+    @classmethod
+    def _irn_hex(cls, v: str) -> str:
+        value = v.strip().lower()
+        if any(c not in "0123456789abcdef" for c in value):
+            raise ValueError("IRN must be a 64-character hexadecimal string.")
+        return value
+
+
+class EInvoiceReadinessResponse(BaseModel):
+    """Result of checking whether an invoice can be submitted to the IRP.
+
+    Attributes:
+        ready: True when no mandatory field is missing or invalid.
+        errors: Human-readable list of problems to fix (empty when ready).
+    """
+
+    ready: bool
+    errors: list[str]
+
+
+class GstStateCodeResponse(BaseModel):
+    """A single entry from the GST state code list."""
+
+    code: str
+    name: str

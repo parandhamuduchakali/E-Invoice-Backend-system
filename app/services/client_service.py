@@ -4,15 +4,37 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.exceptions import ConflictError, NotFoundError, PermissionDeniedError
 from app.models.client import Client
+from app.models.invoice import Invoice
 from app.schemas.client import ClientCreateRequest, ClientResponse, ClientUpdateRequest
 
 logger = logging.getLogger(__name__)
+
+
+async def _email_in_use(
+    db: AsyncSession,
+    owner_id: int,
+    email: str,
+    exclude_client_id: int | None = None,
+) -> bool:
+    """Returns True when the owner already has a client with this email.
+
+    Args:
+        db: Active database session.
+        owner_id: ID of the owning user.
+        email: Contact email to check.
+        exclude_client_id: Client ID to ignore (the record being updated).
+    """
+    query = select(Client.id).where(Client.owner_id == owner_id, Client.email == email)
+    if exclude_client_id is not None:
+        query = query.where(Client.id != exclude_client_id)
+    result = await db.execute(query.limit(1))
+    return result.scalar_one_or_none() is not None
 
 
 async def create_client(
@@ -35,12 +57,16 @@ async def create_client(
     """
     logger.info("Creating client '%s' for user id=%d.", payload.name, owner_id)
 
+    if await _email_in_use(db, owner_id, payload.email):
+        raise ConflictError(f"A client with email '{payload.email}' already exists.")
+
     client = Client(**payload.model_dump(), owner_id=owner_id)
     db.add(client)
 
     try:
         await db.flush()
     except IntegrityError:
+        # Guards the race where two requests create the same email concurrently.
         await db.rollback()
         raise ConflictError(f"A client with email '{payload.email}' already exists.")
 
@@ -139,13 +165,32 @@ async def update_client(
     Raises:
         NotFoundError: When the client does not exist.
         PermissionDeniedError: When the client belongs to another user.
+        ConflictError: When the new email is already used by another client
+            of the same owner.
     """
     client = await _get_owned_client(db, client_id, owner_id)
 
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+
+    # ``name`` and ``email`` are NOT NULL — ignore explicit nulls for them.
+    for required in ("name", "email"):
+        if required in updates and updates[required] is None:
+            del updates[required]
+
+    new_email = updates.get("email")
+    if new_email and new_email != client.email:
+        if await _email_in_use(db, owner_id, new_email, exclude_client_id=client_id):
+            raise ConflictError(f"A client with email '{new_email}' already exists.")
+
+    for field, value in updates.items():
         setattr(client, field, value)
 
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        raise ConflictError(f"A client with email '{new_email}' already exists.")
+
     logger.info("Client id=%d updated by user id=%d.", client_id, owner_id)
     return ClientResponse.model_validate(client)
 
@@ -165,6 +210,18 @@ async def delete_client(
         PermissionDeniedError: When the client belongs to another user.
     """
     client = await _get_owned_client(db, client_id, owner_id)
+
+    # invoices.client_id is NOT NULL with ON DELETE RESTRICT: a client with
+    # invoices cannot be removed. Report it as a conflict instead of a 500.
+    invoice_count = (
+        await db.execute(select(func.count(Invoice.id)).where(Invoice.client_id == client_id))
+    ).scalar_one()
+    if invoice_count:
+        raise ConflictError(
+            f"Client '{client.name}' has {invoice_count} invoice(s) and cannot be deleted. "
+            "Delete or cancel those invoices first."
+        )
+
     await db.delete(client)
     await db.flush()
     logger.info("Client id=%d deleted by user id=%d.", client_id, owner_id)

@@ -1,34 +1,18 @@
-"""Pydantic schemas for invoice and line-item CRUD operations."""
+"""Pydantic schemas for invoice and line-item CRUD operations.
+
+Field docstrings reference the matching key in the GST e-invoice JSON schema
+(INV-01) where one exists.
+"""
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
-from app.models.invoice import InvoiceStatus
-
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-def _validate_date(value: str, field_name: str) -> str:
-    """Ensures a string matches YYYY-MM-DD format.
-
-    Args:
-        value: The string to validate.
-        field_name: Used in the error message.
-
-    Returns:
-        The validated date string unchanged.
-
-    Raises:
-        ValueError: When the string does not match ISO-8601 date format.
-    """
-    if not _DATE_RE.match(value):
-        raise ValueError(f"{field_name} must be in YYYY-MM-DD format.")
-    return value
-
+from app.core import gst
+from app.models.invoice import STATUS_TRANSITIONS, DocumentType, InvoiceStatus, SupplyType
+from app.schemas.gst import DispatchDetails, ShipToDetails, optional_state_code
 
 # ── Line Item Schemas ──────────────────────────────────────────────────────
 
@@ -37,14 +21,44 @@ class LineItemRequest(BaseModel):
     """A single line on a new or updated invoice.
 
     Attributes:
-        description: What was sold or provided.
-        quantity: Number of units (must be positive).
-        unit_price: Price per unit in the account currency (must be ≥ 0).
+        description: ``PrdDesc`` — what was sold or provided (max 300 chars).
+        hsn_code: ``HsnCd`` — 4–8 digit HSN/SAC code. Required for GST
+            e-invoice submission but optional for drafts.
+        is_service: ``IsServc`` — True for services, False for goods.
+        unit: ``Unit`` — unit quantity code (e.g. ``NOS``, ``KGS``, ``OTH``).
+        quantity: ``Qty`` — number of units (must be positive).
+        unit_price: ``UnitPrice`` — price per unit (must be ≥ 0).
+        discount: ``Discount`` — item-level discount (≥ 0, ≤ gross amount).
+        gst_rate: ``GstRt`` — GST percentage for this item. When omitted the
+            invoice-level ``tax_rate`` is used.
     """
 
-    description: str = Field(min_length=1, max_length=500)
+    description: str = Field(min_length=1, max_length=gst.MAX_ITEM_DESCRIPTION_LENGTH)
+    hsn_code: str | None = None
+    is_service: bool = False
+    unit: str | None = Field(default=None, min_length=1, max_length=8)
     quantity: float = Field(gt=0)
     unit_price: float = Field(ge=0)
+    discount: float = Field(default=0.0, ge=0)
+    gst_rate: float | None = Field(default=None, ge=0, le=100)
+
+    @field_validator("hsn_code")
+    @classmethod
+    def _hsn(cls, v: str | None) -> str | None:
+        if v is None or v.strip() == "":
+            return None
+        return gst.validate_hsn_code(v)
+
+    @field_validator("unit")
+    @classmethod
+    def _unit_upper(cls, v: str | None) -> str | None:
+        return v.strip().upper() if v else None
+
+    @model_validator(mode="after")
+    def _discount_within_amount(self) -> LineItemRequest:
+        if self.discount > round(self.quantity * self.unit_price, 2):
+            raise ValueError("Line item discount cannot exceed quantity × unit_price.")
+        return self
 
 
 class LineItemResponse(BaseModel):
@@ -53,85 +67,167 @@ class LineItemResponse(BaseModel):
     Attributes:
         id: Database primary key.
         description: Item description.
+        hsn_code: HSN/SAC code (may be null on drafts).
+        is_service: True for services.
+        unit: Unit quantity code (may be null).
         quantity: Number of units.
         unit_price: Price per unit.
-        amount: Computed quantity × unit_price.
+        amount: Gross amount (``TotAmt``) — quantity × unit_price.
+        discount: Item-level discount.
+        taxable_value: Assessable amount (``AssAmt``) — amount − discount.
+        gst_rate: GST rate applied (resolved from the invoice when null).
+        igst_amount: IGST on this item.
+        cgst_amount: CGST on this item.
+        sgst_amount: SGST on this item.
+        total_amount: Item total including tax (``TotItemVal``).
     """
 
     model_config = {"from_attributes": True}
 
     id: int
     description: str
+    hsn_code: str | None
+    is_service: bool
+    unit: str | None
     quantity: float
     unit_price: float
     amount: float
+    discount: float
+    taxable_value: float
+    gst_rate: float | None
+    igst_amount: float
+    cgst_amount: float
+    sgst_amount: float
+    total_amount: float
 
 
 # ── Invoice Schemas ────────────────────────────────────────────────────────
 
 
-class InvoiceCreateRequest(BaseModel):
+class _InvoiceGstFieldsMixin(BaseModel):
+    """Validators shared by create and update payloads."""
+
+    @field_validator("place_of_supply", check_fields=False)
+    @classmethod
+    def _pos(cls, v: str | None) -> str | None:
+        return optional_state_code(v)
+
+    @field_validator("preceding_invoice_date", check_fields=False)
+    @classmethod
+    def _prec_date(cls, v: str | None) -> str | None:
+        return gst.validate_iso_date(v, "preceding_invoice_date") if v else v
+
+
+class InvoiceCreateRequest(_InvoiceGstFieldsMixin):
     """Payload for POST /api/v1/invoices.
 
     Attributes:
         client_id: Must reference an existing client owned by the caller.
-        issue_date: ISO-8601 date the invoice was issued.
+        document_type: ``DocDtls.Typ`` — INV (default), CRN, or DBN.
+        document_id: Stored upload (``/documents``) this invoice is created from.
+        supply_type: ``TranDtls.SupTyp`` — B2B (default), B2C, SEZWP, …
+        reverse_charge: ``TranDtls.RegRev``.
+        igst_on_intra: ``TranDtls.IgstOnIntra`` — charge IGST even though
+            seller and place of supply are in the same state.
+        place_of_supply: ``BuyerDtls.Pos`` — 2-digit state code. Defaults to
+            the client's place_of_supply, then the client's state_code.
+        source_reference: Number printed on an imported/scanned invoice.
+            Unique per owner — a second import of the same document is a 409.
+        issue_date: ``DocDtls.Dt`` — ISO-8601 date the invoice was issued.
         due_date: ISO-8601 date payment is due (must be ≥ issue_date).
-        tax_rate: Tax percentage applied to the subtotal (0–100).
-        discount: Flat discount deducted from the gross total (≥ 0).
+        preceding_invoice_number: ``PrecDocDtls.InvNo`` — required for
+            credit and debit notes (CRN / DBN).
+        preceding_invoice_date: ``PrecDocDtls.InvDt`` — ISO-8601 date.
+        dispatch_from: Optional ``DispDtls`` block.
+        ship_to: Optional ``ShipDtls`` block.
+        tax_rate: Default GST rate (0–100) for items without ``gst_rate``.
+        discount: ``ValDtls.Discount`` — invoice-level flat discount (≥ 0).
         notes: Optional free-form notes for the client.
         terms: Optional payment terms text.
-        line_items: At least one line item is required.
+        line_items: 1 to 1000 line items.
     """
 
     client_id: int = Field(gt=0)
+    document_type: DocumentType = DocumentType.INV
+    supply_type: SupplyType = SupplyType.B2B
+    reverse_charge: bool = False
+    igst_on_intra: bool = False
+    place_of_supply: str | None = None
+    source_reference: str | None = Field(default=None, min_length=1, max_length=64)
+    document_id: int | None = Field(default=None, gt=0)
     issue_date: str
     due_date: str
+    preceding_invoice_number: str | None = Field(
+        default=None, min_length=1, max_length=gst.MAX_DOCUMENT_NUMBER_LENGTH
+    )
+    preceding_invoice_date: str | None = None
+    dispatch_from: DispatchDetails | None = None
+    ship_to: ShipToDetails | None = None
     tax_rate: float = Field(default=0.0, ge=0, le=100)
     discount: float = Field(default=0.0, ge=0)
     notes: str | None = Field(default=None, max_length=2000)
     terms: str | None = Field(default=None, max_length=2000)
-    line_items: list[LineItemRequest] = Field(min_length=1)
+    line_items: list[LineItemRequest] = Field(min_length=1, max_length=gst.MAX_LINE_ITEMS)
 
     @field_validator("issue_date")
     @classmethod
     def validate_issue_date(cls, v: str) -> str:
-        return _validate_date(v, "issue_date")
+        return gst.validate_iso_date(v, "issue_date")
 
     @field_validator("due_date")
     @classmethod
     def validate_due_date(cls, v: str) -> str:
-        return _validate_date(v, "due_date")
+        return gst.validate_iso_date(v, "due_date")
 
     @model_validator(mode="after")
-    def due_date_after_issue_date(self) -> InvoiceCreateRequest:
-        """Ensures the due date is not before the issue date."""
-        if self.issue_date and self.due_date and self.due_date < self.issue_date:
+    def _cross_field_rules(self) -> InvoiceCreateRequest:
+        """Due date ordering and credit/debit-note prerequisites."""
+        if self.due_date < self.issue_date:
             raise ValueError("due_date must be on or after issue_date.")
+        if self.document_type in (DocumentType.CRN, DocumentType.DBN) and not (
+            self.preceding_invoice_number and self.preceding_invoice_date
+        ):
+            raise ValueError(
+                "preceding_invoice_number and preceding_invoice_date are required "
+                "for credit notes (CRN) and debit notes (DBN)."
+            )
         return self
 
 
-class InvoiceUpdateRequest(BaseModel):
+class InvoiceUpdateRequest(_InvoiceGstFieldsMixin):
     """Payload for PATCH /api/v1/invoices/{id} — all fields optional.
 
     Note:
         Updating ``line_items`` replaces the entire set of existing items.
+        Totals are always recomputed after an update.
     """
 
     status: InvoiceStatus | None = None
+    document_type: DocumentType | None = None
+    supply_type: SupplyType | None = None
+    reverse_charge: bool | None = None
+    igst_on_intra: bool | None = None
+    place_of_supply: str | None = None
+    source_reference: str | None = Field(default=None, max_length=64)
     due_date: str | None = None
+    preceding_invoice_number: str | None = Field(
+        default=None, min_length=1, max_length=gst.MAX_DOCUMENT_NUMBER_LENGTH
+    )
+    preceding_invoice_date: str | None = None
+    dispatch_from: DispatchDetails | None = None
+    ship_to: ShipToDetails | None = None
     tax_rate: float | None = Field(default=None, ge=0, le=100)
     discount: float | None = Field(default=None, ge=0)
     notes: str | None = Field(default=None, max_length=2000)
     terms: str | None = Field(default=None, max_length=2000)
-    line_items: list[LineItemRequest] | None = None
+    line_items: list[LineItemRequest] | None = Field(
+        default=None, min_length=1, max_length=gst.MAX_LINE_ITEMS
+    )
 
     @field_validator("due_date")
     @classmethod
     def validate_due_date(cls, v: str | None) -> str | None:
-        if v is not None:
-            return _validate_date(v, "due_date")
-        return v
+        return gst.validate_iso_date(v, "due_date") if v is not None else v
 
 
 class InvoiceResponse(BaseModel):
@@ -139,17 +235,33 @@ class InvoiceResponse(BaseModel):
 
     Attributes:
         id: Database primary key.
-        invoice_number: Human-readable invoice identifier.
-        owner_id: ID of the owning user.
-        client_id: ID of the billed client.
+        invoice_number: Human-readable invoice identifier (``DocDtls.No``).
+        owner_id: ID of the owning user (seller).
+        client_id: ID of the billed client (buyer).
         status: Current lifecycle state.
+        document_type: INV / CRN / DBN.
+        supply_type: B2B, B2C, SEZWP, SEZWOP, EXPWP, EXPWOP, DEXP.
+        reverse_charge: Reverse-charge flag.
+        igst_on_intra: IGST-on-intra-state flag.
+        place_of_supply: Resolved 2-digit state code (may be null on drafts).
         issue_date: ISO-8601 issue date.
         due_date: ISO-8601 due date.
-        subtotal: Sum of line item amounts.
-        tax_rate: Applied tax percentage.
-        tax_amount: Computed tax value.
-        discount: Applied discount amount.
+        preceding_invoice_number: For credit / debit notes.
+        preceding_invoice_date: For credit / debit notes.
+        dispatch_from: Optional dispatch block.
+        ship_to: Optional ship-to block.
+        subtotal: Sum of gross line amounts.
+        tax_rate: Default GST rate.
+        tax_amount: Total GST (IGST + CGST + SGST).
+        igst_amount: Total IGST.
+        cgst_amount: Total CGST.
+        sgst_amount: Total SGST.
+        discount: Invoice-level discount.
         total: Final payable amount.
+        irn: Invoice Reference Number once registered with the IRP.
+        ack_no: IRP acknowledgement number.
+        ack_date: IRP acknowledgement timestamp.
+        signed_qr_code: Signed QR code from the IRP.
         notes: Client-visible notes.
         terms: Payment terms text.
         created_at: UTC creation timestamp.
@@ -164,18 +276,42 @@ class InvoiceResponse(BaseModel):
     owner_id: int
     client_id: int
     status: InvoiceStatus
+    document_type: DocumentType
+    supply_type: SupplyType
+    reverse_charge: bool
+    igst_on_intra: bool
+    place_of_supply: str | None
+    source_reference: str | None
+    document_id: int | None
     issue_date: str
     due_date: str
+    preceding_invoice_number: str | None
+    preceding_invoice_date: str | None
+    dispatch_from: DispatchDetails | None
+    ship_to: ShipToDetails | None
     subtotal: float
     tax_rate: float
     tax_amount: float
+    igst_amount: float
+    cgst_amount: float
+    sgst_amount: float
     discount: float
     total: float
+    irn: str | None
+    ack_no: str | None
+    ack_date: str | None
+    signed_qr_code: str | None
     notes: str | None
     terms: str | None
     created_at: datetime
     updated_at: datetime | None
     line_items: list[LineItemResponse]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def allowed_status_transitions(self) -> list[InvoiceStatus]:
+        """Statuses this invoice may move to next (see ``STATUS_TRANSITIONS``)."""
+        return sorted(STATUS_TRANSITIONS.get(self.status, set()), key=lambda s: s.value)
 
 
 class InvoiceListItem(BaseModel):
@@ -187,9 +323,13 @@ class InvoiceListItem(BaseModel):
     invoice_number: str
     client_id: int
     status: InvoiceStatus
+    document_type: DocumentType
+    supply_type: SupplyType
     issue_date: str
     due_date: str
     total: float
+    irn: str | None
+    source_reference: str | None = None
     created_at: datetime
 
 
@@ -215,13 +355,22 @@ class DashboardStatsResponse(BaseModel):
     """Aggregated statistics returned by the dashboard endpoint.
 
     Attributes:
-        total_invoices: Total invoice count for the current user.
+        total_invoices: Invoice count for the current user (and client, if filtered).
         total_paid: Sum of totals for paid invoices.
         total_pending: Sum of totals for sent (unpaid) invoices.
         overdue_count: Count of invoices with OVERDUE status.
+        client_id: The client filter that was applied, or null for all clients.
+        by_status: Invoice count per status (``draft``, ``sent``, ``paid``,
+            ``overdue``, ``cancelled``) — always all five keys.
+        amount_by_status: Sum of invoice totals per status, same keys.
+        total_amount: Sum of all invoice totals regardless of status.
     """
 
     total_invoices: int
     total_paid: float
     total_pending: float
     overdue_count: int
+    client_id: int | None = None
+    by_status: dict[str, int] = Field(default_factory=dict)
+    amount_by_status: dict[str, float] = Field(default_factory=dict)
+    total_amount: float = 0.0

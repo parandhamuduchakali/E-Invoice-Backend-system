@@ -47,13 +47,6 @@ class AppError(Exception):
 # ── 400 Bad Request ───────────────────────────────────────────────────────
 
 
-class ValidationError(AppError):
-    """Raised when incoming data fails domain-level validation."""
-
-    status_code = 400
-    error_code = "VALIDATION_ERROR"
-
-
 class BadRequestError(AppError):
     """Raised for malformed or logically invalid requests."""
 
@@ -131,6 +124,45 @@ class BusinessRuleError(AppError):
     error_code = "BUSINESS_RULE_VIOLATION"
 
 
+# ── 413 Payload Too Large ─────────────────────────────────────────────────
+
+
+class PayloadTooLargeError(AppError):
+    """Raised when an uploaded file exceeds the configured size limit."""
+
+    status_code = 413
+    error_code = "PAYLOAD_TOO_LARGE"
+
+
+# ── 429 Too Many Requests ─────────────────────────────────────────────────
+
+
+class RateLimitedError(AppError):
+    """Raised when a caller exceeds a rate limit (e.g. login attempts).
+
+    Args:
+        message: Human-readable description.
+        retry_after: Seconds until the caller may try again (sent as ``Retry-After``).
+    """
+
+    status_code = 429
+    error_code = "RATE_LIMITED"
+
+    def __init__(self, message: str, retry_after: int) -> None:
+        super().__init__(message)
+        self.retry_after = max(1, int(retry_after))
+
+
+# ── 503 Service Unavailable ───────────────────────────────────────────────
+
+
+class ServiceUnavailableError(AppError):
+    """Raised when an optional subsystem (e.g. the OCR engine) is not installed."""
+
+    status_code = 503
+    error_code = "SERVICE_UNAVAILABLE"
+
+
 # ── Handlers ──────────────────────────────────────────────────────────────
 
 
@@ -150,7 +182,8 @@ def register_exception_handlers(app: FastAPI) -> None:
             request.url.path,
             extra={"error_code": exc.error_code, "status_code": exc.status_code},
         )
-        return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+        headers = {"Retry-After": str(exc.retry_after)} if isinstance(exc, RateLimitedError) else None
+        return JSONResponse(status_code=exc.status_code, content=exc.to_dict(), headers=headers)
 
     @app.exception_handler(Exception)
     async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:

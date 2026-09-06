@@ -1,89 +1,264 @@
-"""Invoice management service — CRUD operations and financial calculations.
+"""Invoice management service — CRUD operations and GST tax calculations.
 
 All monetary rounding is performed here so the database always stores
-two-decimal-place values.
+two-decimal-place values.  Tax is computed per line item and split into
+IGST (inter-state) or CGST + SGST (intra-state) based on the seller's state
+and the place of supply.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import date
+from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.exceptions import BusinessRuleError, NotFoundError, PermissionDeniedError
-from app.models.invoice import Invoice, InvoiceStatus, LineItem
+from app.exceptions import (
+    BusinessRuleError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+)
+from app.models.client import Client
+from app.models.invoice import STATUS_TRANSITIONS, Invoice, InvoiceStatus, LineItem
+from app.models.user import User
+from app.schemas.gst import EInvoiceReadinessResponse, IrnRecordRequest
 from app.schemas.invoice import (
     DashboardStatsResponse,
     InvoiceCreateRequest,
     InvoiceResponse,
     InvoiceUpdateRequest,
+    LineItemRequest,
     PaginatedInvoicesResponse,
 )
+from app.services import einvoice_service
 
 logger = logging.getLogger(__name__)
 
 _IMMUTABLE_STATUSES = {InvoiceStatus.PAID, InvoiceStatus.CANCELLED}
 
+# Fields that may still change after an IRN has been issued.
+_POST_IRN_EDITABLE_FIELDS = {"status", "notes", "terms"}
+
+
+# ── Tax computation ────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class ItemPricing:
+    """Computed monetary values for one line item."""
+
+    amount: float
+    taxable_value: float
+    gst_rate: float
+    igst_amount: float
+    cgst_amount: float
+    sgst_amount: float
+    total_amount: float
+
+
+def price_item(
+    quantity: float,
+    unit_price: float,
+    discount: float,
+    gst_rate: float | None,
+    default_rate: float,
+    intra_state: bool,
+) -> ItemPricing:
+    """Computes gross, taxable, tax-split, and total values for one item.
+
+    Args:
+        quantity: Number of units.
+        unit_price: Price per unit.
+        discount: Item-level discount.
+        gst_rate: Item GST rate, or None to use ``default_rate``.
+        default_rate: Invoice-level default GST rate.
+        intra_state: True to split tax into CGST + SGST, False for IGST.
+
+    Returns:
+        An :class:`ItemPricing` with all values rounded to 2 decimals.
+    """
+    rate = gst_rate if gst_rate is not None else default_rate
+    amount = round(quantity * unit_price, 2)
+    taxable = round(amount - discount, 2)
+    tax = round(taxable * rate / 100, 2)
+
+    if intra_state:
+        half = round(tax / 2, 2)
+        cgst, sgst, igst = half, round(tax - half, 2), 0.0
+    else:
+        cgst, sgst, igst = 0.0, 0.0, tax
+
+    return ItemPricing(
+        amount=amount,
+        taxable_value=taxable,
+        gst_rate=rate,
+        igst_amount=igst,
+        cgst_amount=cgst,
+        sgst_amount=sgst,
+        total_amount=round(taxable + tax, 2),
+    )
+
+
+def _build_line_item(item: LineItemRequest) -> LineItem:
+    """Creates an unpriced ORM line item from a request payload."""
+    return LineItem(
+        description=item.description,
+        hsn_code=item.hsn_code,
+        is_service=item.is_service,
+        unit=item.unit,
+        quantity=item.quantity,
+        unit_price=item.unit_price,
+        discount=item.discount,
+        gst_rate=item.gst_rate,
+    )
+
+
+def recompute_invoice(invoice: Invoice, seller: User, client: Client) -> None:
+    """Recomputes every derived monetary value on an invoice in place.
+
+    Resolves the place of supply, decides intra- vs inter-state, prices each
+    line item, and aggregates the invoice totals.
+
+    Args:
+        invoice: Invoice with ``line_items`` loaded.
+        seller: The owning user.
+        client: The billed client.
+    """
+    place_of_supply = einvoice_service.resolve_place_of_supply(invoice, client)
+    intra = einvoice_service.is_intra_state(invoice, seller, place_of_supply)
+
+    subtotal = taxable_total = igst = cgst = sgst = 0.0
+    for item in invoice.line_items:
+        pricing = price_item(
+            item.quantity, item.unit_price, item.discount, item.gst_rate,
+            invoice.tax_rate, intra,
+        )
+        item.amount = pricing.amount
+        item.taxable_value = pricing.taxable_value
+        item.igst_amount = pricing.igst_amount
+        item.cgst_amount = pricing.cgst_amount
+        item.sgst_amount = pricing.sgst_amount
+        item.total_amount = pricing.total_amount
+
+        subtotal += pricing.amount
+        taxable_total += pricing.taxable_value
+        igst += pricing.igst_amount
+        cgst += pricing.cgst_amount
+        sgst += pricing.sgst_amount
+
+    invoice.place_of_supply = place_of_supply
+    invoice.subtotal = round(subtotal, 2)
+    invoice.igst_amount = round(igst, 2)
+    invoice.cgst_amount = round(cgst, 2)
+    invoice.sgst_amount = round(sgst, 2)
+    invoice.tax_amount = round(igst + cgst + sgst, 2)
+    invoice.total = round(taxable_total + invoice.tax_amount - invoice.discount, 2)
+
 
 # ── Private helpers ────────────────────────────────────────────────────────
 
 
-def _compute_totals(
-    items: list,
-    tax_rate: float,
-    discount: float,
-) -> tuple[float, float, float]:
-    """Calculates subtotal, tax amount, and final total.
-
-    Args:
-        items: A list of objects with ``quantity`` and ``unit_price`` attributes.
-        tax_rate: Tax percentage (0–100).
-        discount: Flat discount to deduct from gross.
-
-    Returns:
-        A tuple of (subtotal, tax_amount, total) all rounded to 2 decimal places.
-    """
-    subtotal = round(sum(i.quantity * i.unit_price for i in items), 2)
-    tax_amount = round(subtotal * tax_rate / 100, 2)
-    total = round(subtotal + tax_amount - discount, 2)
-    return subtotal, tax_amount, total
-
-
 async def _generate_invoice_number(db: AsyncSession, owner_id: int) -> str:
-    """Generates a sequential, human-readable invoice number.
+    """Generates the next sequential invoice number for an owner.
 
-    Format: ``INV-{YEAR}-{COUNT:04d}``  e.g. ``INV-2025-0042``.
+    Format: ``INV-{YEAR}-{SEQ:04d}``  e.g. ``INV-2025-0042`` (13 chars, within
+    the 16-character GST limit).  The sequence is per owner and per year and
+    is derived from the highest existing number rather than a row count so
+    that deleted invoices never cause a number to be reused.
 
     Args:
         db: Active database session.
-        owner_id: ID of the owning user (sequence is per-user).
+        owner_id: ID of the owning user.
 
     Returns:
-        A unique invoice number string.
+        The next invoice number string for this owner.
     """
+    year = date.today().year
+    prefix = f"INV-{year}-"
+
     result = await db.execute(
-        select(func.count(Invoice.id)).where(Invoice.owner_id == owner_id)
+        select(Invoice.invoice_number)
+        .where(Invoice.owner_id == owner_id, Invoice.invoice_number.like(f"{prefix}%"))
+        .order_by(Invoice.invoice_number.desc())
+        .limit(1)
     )
-    count = (result.scalar_one() or 0) + 1
-    return f"INV-{date.today().year}-{count:04d}"
+    last_number: str | None = result.scalar_one_or_none()
+
+    next_seq = 1
+    if last_number:
+        suffix = last_number[len(prefix):]
+        if suffix.isdigit():
+            next_seq = int(suffix) + 1
+
+    return f"{prefix}{next_seq:04d}"
+
+
+def _normalise_source_reference(value: str | None) -> str | None:
+    """Trims and upper-cases a source document number; blanks become None."""
+    if value is None:
+        return None
+    cleaned = " ".join(value.split()).upper()
+    return cleaned or None
+
+
+async def _ensure_source_reference_unused(
+    db: AsyncSession, owner_id: int, source_reference: str, exclude_invoice_id: int | None = None
+) -> None:
+    """Raises ConflictError when this owner already imported ``source_reference``.
+
+    Duplicate detection is per owner: two different sellers may legitimately
+    hold documents with the same number.
+    """
+    query = select(Invoice.id, Invoice.invoice_number).where(
+        Invoice.owner_id == owner_id, Invoice.source_reference == source_reference
+    )
+    if exclude_invoice_id is not None:
+        query = query.where(Invoice.id != exclude_invoice_id)
+    existing = (await db.execute(query.limit(1))).first()
+    if existing is not None:
+        raise ConflictError(
+            f"Document '{source_reference}' was already imported as invoice "
+            f"'{existing.invoice_number}' (id {existing.id})."
+        )
+
+
+async def _get_owned_client(db: AsyncSession, client_id: int, owner_id: int) -> Client:
+    """Fetches a client and verifies it belongs to the given owner.
+
+    Raises:
+        NotFoundError: When no such client exists.
+        PermissionDeniedError: When the client belongs to another user.
+    """
+    result = await db.execute(select(Client).where(Client.id == client_id))
+    client: Client | None = result.scalar_one_or_none()
+
+    if client is None:
+        raise NotFoundError("Client", client_id)
+    if client.owner_id != owner_id:
+        raise PermissionDeniedError("You do not have access to this client.")
+
+    return client
+
+
+async def _get_user(db: AsyncSession, user_id: int) -> User:
+    """Fetches a user by primary key."""
+    result = await db.execute(select(User).where(User.id == user_id))
+    user: User | None = result.scalar_one_or_none()
+    if user is None:
+        raise NotFoundError("User", user_id)
+    return user
 
 
 async def _get_owned_invoice(
     db: AsyncSession, invoice_id: int, owner_id: int
 ) -> Invoice:
-    """Fetches an invoice with its line items and verifies ownership.
-
-    Args:
-        db: Active database session.
-        invoice_id: Primary key of the invoice.
-        owner_id: ID of the requesting user.
-
-    Returns:
-        The :class:`~app.models.invoice.Invoice` ORM instance with line_items loaded.
+    """Fetches an invoice with line items, owner, and client, and verifies ownership.
 
     Raises:
         NotFoundError: When the invoice does not exist.
@@ -91,7 +266,11 @@ async def _get_owned_invoice(
     """
     result = await db.execute(
         select(Invoice)
-        .options(selectinload(Invoice.line_items))
+        .options(
+            selectinload(Invoice.line_items),
+            selectinload(Invoice.owner),
+            selectinload(Invoice.client),
+        )
         .where(Invoice.id == invoice_id)
     )
     invoice: Invoice | None = result.scalar_one_or_none()
@@ -104,6 +283,35 @@ async def _get_owned_invoice(
     return invoice
 
 
+async def _reload(db: AsyncSession, invoice_id: int) -> Invoice:
+    """Re-reads an invoice with its line items after a flush."""
+    result = await db.execute(
+        select(Invoice)
+        .options(selectinload(Invoice.line_items))
+        .where(Invoice.id == invoice_id)
+    )
+    return result.scalar_one()
+
+
+async def refresh_overdue(db: AsyncSession, owner_id: int) -> int:
+    """Marks ``sent`` invoices whose due date has passed as ``overdue``.
+
+    Called before listing and before computing dashboard stats so both views
+    reflect today's state without a scheduler.  Returns the number updated.
+    """
+    today = date.today().isoformat()
+    result = await db.execute(
+        update(Invoice)
+        .where(Invoice.owner_id == owner_id, Invoice.status == InvoiceStatus.SENT, Invoice.due_date < today)
+        .values(status=InvoiceStatus.OVERDUE)
+        .execution_options(synchronize_session="fetch")
+    )
+    changed = result.rowcount or 0
+    if changed:
+        logger.info("Marked %d invoice(s) overdue for owner id=%d.", changed, owner_id)
+    return changed
+
+
 # ── Public API ─────────────────────────────────────────────────────────────
 
 
@@ -112,7 +320,7 @@ async def create_invoice(
     payload: InvoiceCreateRequest,
     owner_id: int,
 ) -> InvoiceResponse:
-    """Persists a new invoice with its line items.
+    """Persists a new invoice with its line items and computed GST values.
 
     Args:
         db: Active database session.
@@ -123,58 +331,68 @@ async def create_invoice(
         The created invoice as an :class:`~app.schemas.invoice.InvoiceResponse`.
 
     Raises:
-        IntegrityError: When the client_id does not reference a valid client.
+        NotFoundError: When the client does not exist.
+        PermissionDeniedError: When the client belongs to another user.
+        ConflictError: When a concurrent request claimed the same invoice number.
     """
     logger.info("Creating invoice for user id=%d, client id=%d.", owner_id, payload.client_id)
 
-    subtotal, tax_amount, total = _compute_totals(
-        payload.line_items, payload.tax_rate, payload.discount
-    )
+    client = await _get_owned_client(db, payload.client_id, owner_id)
+    seller = await _get_user(db, owner_id)
+    source_reference = _normalise_source_reference(payload.source_reference)
+    if source_reference:
+        await _ensure_source_reference_unused(db, owner_id, source_reference)
     invoice_number = await _generate_invoice_number(db, owner_id)
 
     invoice = Invoice(
         invoice_number=invoice_number,
         owner_id=owner_id,
-        client_id=payload.client_id,
+        client_id=client.id,
+        document_type=payload.document_type,
+        supply_type=payload.supply_type,
+        reverse_charge=payload.reverse_charge,
+        igst_on_intra=payload.igst_on_intra,
+        place_of_supply=payload.place_of_supply,
+        source_reference=source_reference,
+        document_id=payload.document_id,
         issue_date=payload.issue_date,
         due_date=payload.due_date,
+        preceding_invoice_number=payload.preceding_invoice_number,
+        preceding_invoice_date=payload.preceding_invoice_date,
+        dispatch_from=payload.dispatch_from.model_dump() if payload.dispatch_from else None,
+        ship_to=payload.ship_to.model_dump() if payload.ship_to else None,
         tax_rate=payload.tax_rate,
-        tax_amount=tax_amount,
         discount=payload.discount,
-        subtotal=subtotal,
-        total=total,
         notes=payload.notes,
         terms=payload.terms,
+        line_items=[_build_line_item(item) for item in payload.line_items],
     )
+    recompute_invoice(invoice, seller, client)
     db.add(invoice)
 
     try:
-        await db.flush()  # Obtain the invoice PK before inserting line items.
-    except IntegrityError:
+        await db.flush()
+    except IntegrityError as exc:
         await db.rollback()
-        logger.warning("Invoice creation failed — invalid client id=%d.", payload.client_id)
-        raise BusinessRuleError(
-            f"Client with id '{payload.client_id}' does not exist or does not belong to you."
+        if "source_ref" in str(exc.orig).lower():
+            raise ConflictError(
+                f"An invoice imported from document '{source_reference}' already exists."
+            ) from exc
+        logger.warning(
+            "Invoice creation failed for user id=%d — number '%s' already taken.",
+            owner_id,
+            invoice_number,
         )
+        raise ConflictError(
+            f"Invoice number '{invoice_number}' was just taken by another request. Please retry."
+        ) from exc
 
-    for item in payload.line_items:
-        db.add(LineItem(
-            invoice_id=invoice.id,
-            description=item.description,
-            quantity=item.quantity,
-            unit_price=item.unit_price,
-            amount=round(item.quantity * item.unit_price, 2),
-        ))
+    if payload.document_id is not None:
+        from app.services import document_service  # local import: avoids a cycle
 
-    await db.flush()
+        await document_service.link_invoice(db, payload.document_id, owner_id, invoice)
 
-    # Re-fetch with line_items eagerly loaded.
-    result = await db.execute(
-        select(Invoice)
-        .options(selectinload(Invoice.line_items))
-        .where(Invoice.id == invoice.id)
-    )
-    fresh = result.scalar_one()
+    fresh = await _reload(db, invoice.id)
     logger.info("Invoice id=%d (%s) created.", fresh.id, fresh.invoice_number)
     return InvoiceResponse.model_validate(fresh)
 
@@ -186,6 +404,7 @@ async def list_invoices(
     size: int = 10,
     status: str | None = None,
     search: str | None = None,
+    client_id: int | None = None,
 ) -> PaginatedInvoicesResponse:
     """Returns a paginated, optionally filtered list of invoices.
 
@@ -196,14 +415,19 @@ async def list_invoices(
         size: Number of results per page (max 100).
         status: Optional status filter string.
         search: Optional search term matched against the invoice number.
+        client_id: Optional filter to one client's invoices (client-wise view).
 
     Returns:
         A :class:`~app.schemas.invoice.PaginatedInvoicesResponse`.
     """
+    await refresh_overdue(db, owner_id)
+
     query = select(Invoice).where(Invoice.owner_id == owner_id)
 
     if status:
         query = query.where(Invoice.status == status)
+    if client_id is not None:
+        query = query.where(Invoice.client_id == client_id)
     if search:
         query = query.where(
             or_(Invoice.invoice_number.ilike(f"%{search}%"))
@@ -231,14 +455,6 @@ async def get_invoice(
 ) -> InvoiceResponse:
     """Returns a single invoice by ID including its line items.
 
-    Args:
-        db: Active database session.
-        invoice_id: Primary key to look up.
-        owner_id: ID of the requesting user.
-
-    Returns:
-        The invoice as an :class:`~app.schemas.invoice.InvoiceResponse`.
-
     Raises:
         NotFoundError: When the invoice does not exist.
         PermissionDeniedError: When the invoice belongs to another user.
@@ -253,69 +469,74 @@ async def update_invoice(
     payload: InvoiceUpdateRequest,
     owner_id: int,
 ) -> InvoiceResponse:
-    """Applies a partial update to an invoice.
+    """Applies a partial update to an invoice and recomputes all totals.
 
-    Updating ``line_items`` replaces the entire existing set.
-    Paid or cancelled invoices cannot be modified.
-
-    Args:
-        db: Active database session.
-        invoice_id: Primary key of the invoice to update.
-        payload: Fields to update.
-        owner_id: ID of the requesting user.
-
-    Returns:
-        The updated invoice as an :class:`~app.schemas.invoice.InvoiceResponse`.
+    Updating ``line_items`` replaces the entire existing set.  Paid or
+    cancelled invoices cannot be modified.  Once an IRN has been recorded
+    only ``status``, ``notes`` and ``terms`` may change.
 
     Raises:
         NotFoundError: When the invoice does not exist.
         PermissionDeniedError: When the invoice belongs to another user.
-        BusinessRuleError: When the invoice status prevents modification.
+        BusinessRuleError: When the invoice status or IRN prevents modification.
     """
     invoice = await _get_owned_invoice(db, invoice_id, owner_id)
 
     if invoice.status in _IMMUTABLE_STATUSES:
         raise BusinessRuleError(
-            f"Invoice '{invoice.invoice_number}' has status '{invoice.status}' "
+            f"Invoice '{invoice.invoice_number}' has status '{invoice.status.value}' "
             "and cannot be modified."
         )
 
-    update_data = payload.model_dump(exclude_unset=True)
+    update_data: dict[str, Any] = payload.model_dump(exclude_unset=True)
 
-    if "line_items" in update_data:
-        for li in list(invoice.line_items):
-            await db.delete(li)
+    # NOT NULL columns — an explicit ``null`` in the payload is ignored.
+    for required in (
+        "status", "document_type", "supply_type", "reverse_charge",
+        "igst_on_intra", "due_date", "tax_rate", "discount",
+    ):
+        if required in update_data and update_data[required] is None:
+            del update_data[required]
+
+    new_status = update_data.get("status")
+    if new_status is not None and new_status != invoice.status:
+        allowed = STATUS_TRANSITIONS.get(invoice.status, set())
+        if new_status not in allowed:
+            raise BusinessRuleError(
+                f"Invoice '{invoice.invoice_number}' cannot move from '{invoice.status.value}' to "
+                f"'{new_status.value}'. Allowed: {', '.join(sorted(s.value for s in allowed)) or 'none'}."
+            )
+
+    if invoice.irn:
+        locked = set(update_data) - _POST_IRN_EDITABLE_FIELDS
+        if locked:
+            raise BusinessRuleError(
+                f"Invoice '{invoice.invoice_number}' is registered with IRN "
+                f"'{invoice.irn}'. Fields {sorted(locked)} cannot be changed; "
+                "cancel it and issue a new document instead."
+            )
+
+    if "source_reference" in update_data:
+        new_ref = _normalise_source_reference(update_data["source_reference"])
+        update_data["source_reference"] = new_ref
+        if new_ref and new_ref != invoice.source_reference:
+            await _ensure_source_reference_unused(db, owner_id, new_ref, exclude_invoice_id=invoice.id)
+
+    replace_items = update_data.pop("line_items", None)
+
+    if replace_items is not None and payload.line_items is not None:
+        for existing in list(invoice.line_items):
+            await db.delete(existing)
         await db.flush()
-
-        new_items = payload.line_items or []
-        for item in new_items:
-            db.add(LineItem(
-                invoice_id=invoice.id,
-                description=item.description,
-                quantity=item.quantity,
-                unit_price=item.unit_price,
-                amount=round(item.quantity * item.unit_price, 2),
-            ))
-
-        tax_rate = update_data.get("tax_rate", invoice.tax_rate)
-        discount = update_data.get("discount", invoice.discount)
-        subtotal, tax_amount, total = _compute_totals(new_items, tax_rate, discount)
-        invoice.subtotal = subtotal
-        invoice.tax_amount = tax_amount
-        invoice.total = total
-        del update_data["line_items"]
+        invoice.line_items = [_build_line_item(item) for item in payload.line_items]
 
     for field, value in update_data.items():
         setattr(invoice, field, value)
 
+    recompute_invoice(invoice, invoice.owner, invoice.client)
     await db.flush()
 
-    result = await db.execute(
-        select(Invoice)
-        .options(selectinload(Invoice.line_items))
-        .where(Invoice.id == invoice.id)
-    )
-    fresh = result.scalar_one()
+    fresh = await _reload(db, invoice.id)
     logger.info("Invoice id=%d updated by user id=%d.", invoice_id, owner_id)
     return InvoiceResponse.model_validate(fresh)
 
@@ -325,17 +546,12 @@ async def delete_invoice(
 ) -> None:
     """Deletes an invoice and its line items.
 
-    Paid invoices cannot be deleted; cancel them first.
-
-    Args:
-        db: Active database session.
-        invoice_id: Primary key of the invoice to delete.
-        owner_id: ID of the requesting user.
+    Paid invoices and IRP-registered invoices cannot be deleted; cancel them.
 
     Raises:
         NotFoundError: When the invoice does not exist.
         PermissionDeniedError: When the invoice belongs to another user.
-        BusinessRuleError: When trying to delete a paid invoice.
+        BusinessRuleError: When the invoice is paid or has an IRN.
     """
     invoice = await _get_owned_invoice(db, invoice_id, owner_id)
 
@@ -343,50 +559,135 @@ async def delete_invoice(
         raise BusinessRuleError(
             "Paid invoices cannot be deleted. Cancel the invoice first."
         )
+    if invoice.irn:
+        raise BusinessRuleError(
+            "Invoices registered with the IRP cannot be deleted. Cancel the invoice instead."
+        )
 
     await db.delete(invoice)
     await db.flush()
     logger.info("Invoice id=%d deleted by user id=%d.", invoice_id, owner_id)
 
 
+# ── GST e-invoice ──────────────────────────────────────────────────────────
+
+
+async def check_einvoice_readiness(
+    db: AsyncSession, invoice_id: int, owner_id: int
+) -> EInvoiceReadinessResponse:
+    """Reports whether an invoice has every mandatory field for IRP submission.
+
+    Raises:
+        NotFoundError: When the invoice does not exist.
+        PermissionDeniedError: When the invoice belongs to another user.
+    """
+    invoice = await _get_owned_invoice(db, invoice_id, owner_id)
+    errors = einvoice_service.readiness_errors(invoice, invoice.owner, invoice.client)
+    return EInvoiceReadinessResponse(ready=not errors, errors=errors)
+
+
+async def get_einvoice_payload(
+    db: AsyncSession, invoice_id: int, owner_id: int
+) -> dict[str, Any]:
+    """Builds the e-invoice schema v1.1 JSON for an invoice.
+
+    Raises:
+        NotFoundError: When the invoice does not exist.
+        PermissionDeniedError: When the invoice belongs to another user.
+        BusinessRuleError: When mandatory GST fields are missing.
+    """
+    invoice = await _get_owned_invoice(db, invoice_id, owner_id)
+    errors = einvoice_service.readiness_errors(invoice, invoice.owner, invoice.client)
+    if errors:
+        raise BusinessRuleError(
+            "Invoice is not ready for e-invoice generation: " + " ".join(errors)
+        )
+    return einvoice_service.build_einvoice_payload(invoice, invoice.owner, invoice.client)
+
+
+async def record_irn(
+    db: AsyncSession,
+    invoice_id: int,
+    payload: IrnRecordRequest,
+    owner_id: int,
+) -> InvoiceResponse:
+    """Stores the IRP's registration response (IRN, ack no/date, signed QR).
+
+    Raises:
+        NotFoundError: When the invoice does not exist.
+        PermissionDeniedError: When the invoice belongs to another user.
+        BusinessRuleError: When the invoice is not ready or already registered.
+        ConflictError: When the IRN is already recorded on another invoice.
+    """
+    invoice = await _get_owned_invoice(db, invoice_id, owner_id)
+
+    errors = einvoice_service.readiness_errors(invoice, invoice.owner, invoice.client)
+    if errors:
+        raise BusinessRuleError("Cannot record IRN: " + " ".join(errors))
+
+    invoice.irn = payload.irn
+    invoice.ack_no = payload.ack_no
+    invoice.ack_date = payload.ack_date
+    invoice.signed_qr_code = payload.signed_qr_code
+    if invoice.status == InvoiceStatus.DRAFT:
+        invoice.status = InvoiceStatus.SENT
+
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        raise ConflictError(f"IRN '{payload.irn}' is already recorded on another invoice.")
+
+    fresh = await _reload(db, invoice.id)
+    logger.info("Invoice id=%d registered with IRN %s.", invoice_id, payload.irn)
+    return InvoiceResponse.model_validate(fresh)
+
+
 async def get_dashboard_stats(
-    db: AsyncSession, owner_id: int
+    db: AsyncSession, owner_id: int, client_id: int | None = None
 ) -> DashboardStatsResponse:
     """Returns aggregated invoice statistics for the dashboard.
 
+    One grouped query gives the count and total per status; the response
+    exposes both the legacy headline numbers and the full per-status
+    breakdown so the dashboard can show pending / paid / overdue / cancelled
+    counts that reconcile exactly with the invoice list.
+
     Args:
         db: Active database session.
-        owner_id: ID of the requesting user.
-
-    Returns:
-        A :class:`~app.schemas.invoice.DashboardStatsResponse`.
+        owner_id: ID of the requesting user (always applied — tenant boundary).
+        client_id: Optional client filter for a client-wise dashboard.
     """
+    await refresh_overdue(db, owner_id)
+
+    query = (
+        select(Invoice.status, func.count(Invoice.id), func.coalesce(func.sum(Invoice.total), 0.0))
+        .where(Invoice.owner_id == owner_id)
+        .group_by(Invoice.status)
+    )
+    if client_id is not None:
+        query = query.where(Invoice.client_id == client_id)
+
     try:
-        total_q = await db.execute(
-            select(func.count(Invoice.id)).where(Invoice.owner_id == owner_id)
-        )
-        paid_q = await db.execute(
-            select(func.coalesce(func.sum(Invoice.total), 0.0)).where(
-                Invoice.owner_id == owner_id, Invoice.status == InvoiceStatus.PAID
-            )
-        )
-        pending_q = await db.execute(
-            select(func.coalesce(func.sum(Invoice.total), 0.0)).where(
-                Invoice.owner_id == owner_id, Invoice.status == InvoiceStatus.SENT
-            )
-        )
-        overdue_q = await db.execute(
-            select(func.count(Invoice.id)).where(
-                Invoice.owner_id == owner_id, Invoice.status == InvoiceStatus.OVERDUE
-            )
-        )
+        rows = (await db.execute(query)).all()
     except Exception:
         logger.exception("Failed to compute dashboard stats for user id=%d.", owner_id)
         raise
 
+    counts = {status.value: 0 for status in InvoiceStatus}
+    totals = {status.value: 0.0 for status in InvoiceStatus}
+    for status, count, amount in rows:
+        key = status.value if isinstance(status, InvoiceStatus) else str(status).lower()
+        counts[key] = int(count)
+        totals[key] = round(float(amount), 2)
+
     return DashboardStatsResponse(
-        total_invoices=total_q.scalar_one(),
-        total_paid=round(paid_q.scalar_one(), 2),
-        total_pending=round(pending_q.scalar_one(), 2),
-        overdue_count=overdue_q.scalar_one(),
+        total_invoices=sum(counts.values()),
+        total_paid=totals["paid"],
+        total_pending=totals["sent"],
+        overdue_count=counts["overdue"],
+        client_id=client_id,
+        by_status=counts,
+        amount_by_status=totals,
+        total_amount=round(sum(totals.values()), 2),
     )

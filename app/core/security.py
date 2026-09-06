@@ -6,7 +6,7 @@ Never import raw secrets here — always use :func:`app.config.get_settings`.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import bcrypt
@@ -49,12 +49,12 @@ def create_access_token(
     """
     settings = get_settings()
     expire_seconds = settings.access_token_expire_minutes * 60
-    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expire_seconds)
+    expires_at = datetime.now(UTC) + timedelta(seconds=expire_seconds)
 
     payload: dict[str, Any] = {
         "sub": subject,
         "exp": expires_at,
-        "iat": datetime.now(timezone.utc),
+        "iat": datetime.now(UTC),
         "type": "access",
     }
     if extra_claims:
@@ -65,18 +65,35 @@ def create_access_token(
     return token, expire_seconds
 
 
-def decode_access_token(token: str) -> dict[str, Any]:
-    """Decodes and validates a JWT access token.
+def create_refresh_token(subject: str, extra_claims: dict[str, Any] | None = None) -> tuple[str, int]:
+    """Creates a long-lived JWT used only to obtain new access tokens.
 
-    Args:
-        token: The raw JWT string from the ``Authorization: Bearer`` header.
+    Refresh tokens carry ``type: "refresh"`` and are rejected by
+    :func:`decode_access_token`, so a stolen refresh token cannot be used
+    directly as a bearer credential.
 
     Returns:
-        The decoded payload dictionary.
+        A tuple of (``encoded_token``, ``expires_in_seconds``).
+    """
+    settings = get_settings()
+    expire_seconds = settings.refresh_token_expire_days * 24 * 3600
+    now = datetime.now(UTC)
+    payload: dict[str, Any] = {
+        "sub": subject,
+        "exp": now + timedelta(seconds=expire_seconds),
+        "iat": now,
+        "type": "refresh",
+    }
+    if extra_claims:
+        payload.update(extra_claims)
+    return jwt.encode(payload, settings.secret_key, algorithm=settings.algorithm), expire_seconds
+
+
+def decode_token(token: str, expected_type: str) -> dict[str, Any]:
+    """Decodes a JWT and checks its ``type`` claim.
 
     Raises:
-        InvalidTokenError: When the token is malformed, expired, or its
-            ``type`` claim is not ``"access"``.
+        InvalidTokenError: Malformed, expired, or wrong-type token.
     """
     settings = get_settings()
     try:
@@ -85,7 +102,16 @@ def decode_access_token(token: str) -> dict[str, Any]:
         logger.warning("JWT decode failed: %s", exc)
         raise InvalidTokenError("Token is invalid or has expired.") from exc
 
-    if payload.get("type") != "access":
-        raise InvalidTokenError("Token type is not 'access'.")
-
+    if payload.get("type") != expected_type:
+        raise InvalidTokenError(f"Token type is not '{expected_type}'.")
     return payload
+
+
+def decode_access_token(token: str) -> dict[str, Any]:
+    """Decodes and validates a JWT access token (``type: "access"``)."""
+    return decode_token(token, "access")
+
+
+def decode_refresh_token(token: str) -> dict[str, Any]:
+    """Decodes and validates a JWT refresh token (``type: "refresh"``)."""
+    return decode_token(token, "refresh")

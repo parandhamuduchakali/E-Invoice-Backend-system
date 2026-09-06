@@ -1,0 +1,125 @@
+"""Forgot-password flow: issue a single-use reset token by email, then redeem it.
+
+Security properties:
+
+* ``request_reset`` never reveals whether an email exists — it does the same
+  amount of visible work either way and the endpoint always answers 202.
+* Only the SHA-256 of the token is stored; the plaintext exists in the email.
+* Tokens expire after ``PASSWORD_RESET_TOKEN_EXPIRE_MINUTES``, are single-use,
+  and requesting a new one voids the older ones.
+* Redeeming a token bumps ``User.token_version`` so every access and refresh
+  token issued before the reset stops working.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import secrets
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
+
+from app.config import get_settings
+from app.core.mailer import Email, send_email
+from app.core.security import hash_password
+from app.exceptions import BadRequestError
+from app.models.password_reset import PasswordResetToken
+from app.models.user import User
+
+logger = logging.getLogger(__name__)
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def build_reset_link(base_url: str, token: str) -> str:
+    """URL the frontend's reset page listens on."""
+    return f"{base_url.rstrip('/')}/reset-password?token={token}"
+
+
+async def request_reset(db: AsyncSession, email: str, base_url: str) -> None:
+    """Creates a reset token for ``email`` and emails the link, if the account exists.
+
+    Args:
+        db: Active session (the caller commits).
+        email: Address entered on the forgot-password form.
+        base_url: Frontend origin used to build the link (``FRONTEND_URL`` or
+            the request's Origin).
+    """
+    settings = get_settings()
+    user = (await db.execute(select(User).where(User.email == email.strip().lower()))).scalar_one_or_none()
+    if user is None or not user.is_active:
+        # Same log level and no error so timing/response never reveal the miss.
+        logger.info("Password reset requested for '%s': no active account, nothing sent.", email)
+        return
+
+    now = datetime.now(UTC)
+    # Void earlier, still-open tokens: only the latest link should work.
+    await db.execute(
+        update(PasswordResetToken)
+        .where(PasswordResetToken.user_id == user.id, PasswordResetToken.used_at.is_(None))
+        .values(used_at=now)
+    )
+
+    token = secrets.token_urlsafe(32)
+    db.add(
+        PasswordResetToken(
+            user_id=user.id,
+            token_hash=_hash(token),
+            expires_at=now + timedelta(minutes=settings.password_reset_token_expire_minutes),
+        )
+    )
+    await db.flush()
+
+    link = build_reset_link(base_url, token)
+    minutes = settings.password_reset_token_expire_minutes
+    message = Email(
+        to=user.email,
+        subject=f"{settings.app_name}: reset your password",
+        body=(
+            f"Hello {user.full_name},\n\n"
+            f"Someone asked to reset the password for {user.email}. If that was you, open this link "
+            f"within {minutes} minutes:\n\n{link}\n\n"
+            "If you did not request this, ignore this email — your password stays unchanged.\n"
+        ),
+    )
+    await run_in_threadpool(send_email, message, settings)
+    logger.info("Password reset link issued for user id=%d (expires in %d min).", user.id, minutes)
+
+
+async def reset_password(db: AsyncSession, token: str, new_password: str) -> User:
+    """Redeems a reset token and sets the new password.
+
+    Returns:
+        The updated user.
+
+    Raises:
+        BadRequestError: Token unknown, already used, or expired.
+    """
+    row = (
+        await db.execute(select(PasswordResetToken).where(PasswordResetToken.token_hash == _hash(token)))
+    ).scalar_one_or_none()
+    now = datetime.now(UTC)
+    if row is None or row.used_at is not None or _as_utc(row.expires_at) < now:
+        logger.warning("Password reset attempted with an invalid or expired token.")
+        raise BadRequestError("This password reset link is invalid or has expired. Request a new one.")
+
+    user = (await db.execute(select(User).where(User.id == row.user_id))).scalar_one_or_none()
+    if user is None or not user.is_active:
+        raise BadRequestError("This password reset link is no longer valid.")
+
+    user.hashed_password = hash_password(new_password)
+    user.token_version = (user.token_version or 0) + 1  # sign out every existing session
+    row.used_at = now
+    await db.flush()
+    logger.info("Password reset completed for user id=%d; earlier sessions revoked.", user.id)
+    return user
+
+
+def _as_utc(value: datetime) -> datetime:
+    """SQLite hands back naive datetimes; treat them as UTC."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)

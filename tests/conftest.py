@@ -1,19 +1,30 @@
 """Shared pytest fixtures for E-Invoice backend tests.
 
 Uses an in-memory SQLite database so tests never touch the production DB.
+Tables are created and dropped around every test so each test starts from
+an empty database.
 """
 
 from __future__ import annotations
 
-import asyncio
-from typing import AsyncGenerator
+import os
+import tempfile
+from collections.abc import AsyncGenerator
 
-import pytest
-import pytest_asyncio
+# Tests must never write into the developer's logs/app.log or pick up a
+# non-default OCR backend from .env; environment variables override .env.
+os.environ["LOG_FILE"] = ""
+os.environ["LOG_LEVEL"] = "WARNING"
+os.environ["OCR_BACKEND"] = "paddle"
+os.environ["FRONTEND_DIST"] = ""
+os.environ["UPLOAD_DIR"] = tempfile.mkdtemp(prefix="einvoice-test-uploads-")
+os.environ["LOGIN_RATE_LIMIT_ATTEMPTS"] = "5"
+
+import pytest_asyncio  # noqa: E402
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.database import Base, get_db
+from app.database import Base, enable_sqlite_foreign_keys, get_db
 from app.main import app
 
 # ── In-memory test database ───────────────────────────────────────────────
@@ -21,12 +32,13 @@ from app.main import app
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 
 test_engine = create_async_engine(TEST_DATABASE_URL, echo=False)
+enable_sqlite_foreign_keys(test_engine)
 TestSession = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
 
 
-@pytest_asyncio.fixture(scope="session", autouse=True)
+@pytest_asyncio.fixture(autouse=True)
 async def create_tables() -> AsyncGenerator[None, None]:
-    """Creates all tables once per test session in the in-memory DB."""
+    """Creates all tables before each test and drops them afterwards."""
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield
@@ -57,3 +69,31 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
         yield ac
 
     app.dependency_overrides.clear()
+
+
+# ── Auth helpers ──────────────────────────────────────────────────────────
+
+
+async def register_and_login(ac: AsyncClient, email: str) -> dict[str, str]:
+    """Registers a user and returns an Authorization header dict for them."""
+    await ac.post(
+        "/api/v1/auth/register",
+        json={"email": email, "full_name": "Test User", "password": "securepassword123"},
+    )
+    response = await ac.post(
+        "/api/v1/auth/login", json={"email": email, "password": "securepassword123"}
+    )
+    token = response.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest_asyncio.fixture()
+async def auth_headers(client: AsyncClient) -> dict[str, str]:
+    """Authorization header for a default test user."""
+    return await register_and_login(client, "owner@example.com")
+
+
+@pytest_asyncio.fixture()
+async def other_auth_headers(client: AsyncClient) -> dict[str, str]:
+    """Authorization header for a second, unrelated user."""
+    return await register_and_login(client, "other@example.com")

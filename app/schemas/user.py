@@ -1,14 +1,32 @@
-"""Pydantic schemas for user registration, login, and profile responses."""
+"""Pydantic schemas for user registration, login, profiles and member management."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+
+from app.core import gst
+from app.models.user import UserRole
+from app.schemas.gst import (
+    check_gstin_matches_state,
+    optional_gstin,
+    optional_pincode,
+    optional_state_code,
+)
+
+SELLER_PROFILE_FIELDS = frozenset({
+    "legal_name", "trade_name", "gstin", "address1", "address2", "location", "pincode", "state_code", "phone",
+})
+"""Fields of ``PATCH /users/me`` that require the seller-profile permission."""
 
 
 class UserRegisterRequest(BaseModel):
     """Payload for POST /api/v1/auth/register.
+
+    Self-registration creates a workspace owner (``manager``); the very first
+    account on an empty system becomes ``admin``.  Engineers and client users
+    are created by a manager/admin through ``POST /api/v1/users/``.
 
     Attributes:
         email: Must be a valid RFC-5322 email address.
@@ -42,41 +60,178 @@ class UserLoginRequest(BaseModel):
 class UserUpdateRequest(BaseModel):
     """Payload for PATCH /api/v1/users/me.
 
-    All fields are optional — only provided fields are updated.
+    All fields are optional — only provided fields are updated.  The GST
+    seller profile fields map to ``SellerDtls`` in the e-invoice schema and
+    may only be changed by a workspace owner (manager/admin).
 
     Attributes:
         full_name: New display name.
         email: New email address.
+        legal_name: Legal name per PAN (``LglNm``).
+        trade_name: Trade name (``TrdNm``).
+        gstin: Supplier GSTIN — validated for format and check character.
+        address1: Building / street (``Addr1``).
+        address2: Additional address line (``Addr2``).
+        location: City or place (``Loc``).
+        pincode: 6-digit pincode (``Pin``).
+        state_code: 2-digit GST state code (``Stcd``).
+        phone: Contact number (``Ph``), 6–12 digits.
     """
 
     full_name: str | None = Field(default=None, min_length=1, max_length=255)
     email: EmailStr | None = None
 
+    legal_name: str | None = Field(default=None, min_length=3, max_length=gst.MAX_LEGAL_NAME_LENGTH)
+    trade_name: str | None = Field(default=None, max_length=gst.MAX_LEGAL_NAME_LENGTH)
+    gstin: str | None = None
+    address1: str | None = Field(default=None, min_length=1, max_length=gst.MAX_ADDRESS_LENGTH)
+    address2: str | None = Field(default=None, max_length=gst.MAX_ADDRESS_LENGTH)
+    location: str | None = Field(default=None, min_length=1, max_length=gst.MAX_LOCATION_LENGTH)
+    pincode: str | None = None
+    state_code: str | None = None
+    phone: str | None = Field(default=None, pattern=r"^\d{6,12}$")
+
+    @field_validator("gstin")
+    @classmethod
+    def _gstin(cls, v: str | None) -> str | None:
+        return optional_gstin(v)
+
+    @field_validator("pincode")
+    @classmethod
+    def _pincode(cls, v: str | None) -> str | None:
+        return optional_pincode(v)
+
+    @field_validator("state_code")
+    @classmethod
+    def _state(cls, v: str | None) -> str | None:
+        return optional_state_code(v)
+
+    @model_validator(mode="after")
+    def _gstin_matches_state(self) -> UserUpdateRequest:
+        check_gstin_matches_state(self.gstin, self.state_code)
+        return self
+
+
+class UserCreateRequest(BaseModel):
+    """Payload for POST /api/v1/users/ — a manager/admin adds a member.
+
+    Attributes:
+        email: Login email for the new member.
+        full_name: Display name.
+        password: Initial password (share it out-of-band; at least 8 chars).
+        role: ``manager``, ``engineer`` or ``client`` (``admin`` only by admins).
+        client_id: Required when ``role`` is ``client``: the client record in
+            this workspace the user represents. Must be null otherwise.
+    """
+
+    email: EmailStr
+    full_name: str = Field(min_length=1, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+    role: UserRole = UserRole.ENGINEER
+    client_id: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _client_role_needs_client(self) -> UserCreateRequest:
+        if self.role == UserRole.CLIENT and self.client_id is None:
+            raise ValueError("client_id is required for users with the 'client' role.")
+        if self.role != UserRole.CLIENT and self.client_id is not None:
+            raise ValueError("client_id may only be set for users with the 'client' role.")
+        return self
+
+
+class UserAdminUpdateRequest(BaseModel):
+    """Payload for PATCH /api/v1/users/{id} — change a member's role, client, status or password.
+
+    Attributes:
+        role: New role (subject to the caller's assignable roles).
+        client_id: New client record for ``client`` users.
+        is_active: False disables login without deleting history.
+        full_name: Display name.
+        password: Reset the member's password (share it out-of-band).
+    """
+
+    role: UserRole | None = None
+    client_id: int | None = Field(default=None, gt=0)
+    is_active: bool | None = None
+    full_name: str | None = Field(default=None, min_length=1, max_length=255)
+    password: str | None = Field(default=None, min_length=8, max_length=128)
+
+
+class PasswordChangeRequest(BaseModel):
+    """Payload for POST /api/v1/users/me/password.
+
+    Attributes:
+        current_password: The password in use now (re-verified).
+        new_password: Replacement password, at least 8 characters.
+    """
+
+    current_password: str = Field(min_length=1)
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @model_validator(mode="after")
+    def _must_differ(self) -> PasswordChangeRequest:
+        if self.current_password == self.new_password:
+            raise ValueError("The new password must differ from the current one.")
+        return self
+
 
 class TokenResponse(BaseModel):
-    """Returned by the login endpoint.
+    """Returned by the login and refresh endpoints.
 
     Attributes:
         access_token: Short-lived JWT bearer token.
         token_type: Always ``"bearer"``.
-        expires_in: Seconds until the token expires.
+        expires_in: Seconds until the access token expires.
+        refresh_token: Long-lived token for ``POST /auth/refresh``.
+        refresh_expires_in: Seconds until the refresh token expires.
     """
 
     access_token: str
     token_type: str = "bearer"
     expires_in: int
+    refresh_token: str
+    refresh_expires_in: int
+
+
+class RefreshRequest(BaseModel):
+    """Payload for POST /api/v1/auth/refresh."""
+
+    refresh_token: str = Field(min_length=1)
+
+
+class ForgotPasswordRequest(BaseModel):
+    """Payload for POST /api/v1/auth/forgot-password."""
+
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    """Payload for POST /api/v1/auth/reset-password.
+
+    Attributes:
+        token: The value from the emailed link's ``?token=`` parameter.
+        new_password: Replacement password, at least 8 characters.
+    """
+
+    token: str = Field(min_length=16, max_length=256)
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class UserResponse(BaseModel):
-    """Public representation of a user account.
+    """Public representation of a user account including role and GST seller profile.
 
     Attributes:
         id: Unique integer identifier.
         email: Email address.
         full_name: Display name.
         is_active: Whether the account is active.
-        is_admin: Whether the user has admin privileges.
+        is_admin: True when ``role`` is ``admin`` (kept for compatibility).
+        role: ``admin`` / ``manager`` / ``engineer`` / ``client``.
+        organization_id: Workspace owner id for members; null for owners.
+        client_id: Client record for ``client`` users; null otherwise.
         created_at: UTC datetime of account creation.
+        legal_name, trade_name, gstin, address1, address2, location, pincode,
+        state_code, phone: GST seller profile (null until configured).
     """
 
     model_config = {"from_attributes": True}
@@ -86,4 +241,17 @@ class UserResponse(BaseModel):
     full_name: str
     is_active: bool
     is_admin: bool
+    role: UserRole
+    organization_id: int | None = None
+    client_id: int | None = None
     created_at: datetime
+
+    legal_name: str | None = None
+    trade_name: str | None = None
+    gstin: str | None = None
+    address1: str | None = None
+    address2: str | None = None
+    location: str | None = None
+    pincode: str | None = None
+    state_code: str | None = None
+    phone: str | None = None

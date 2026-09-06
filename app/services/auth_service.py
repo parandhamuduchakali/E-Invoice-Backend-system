@@ -8,13 +8,25 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import create_access_token, hash_password, verify_password
-from app.exceptions import AuthenticationError, ConflictError
-from app.models.user import User
+from app.config import get_settings
+from app.core.security import (
+    create_access_token,
+    create_refresh_token,
+    decode_refresh_token,
+    hash_password,
+    verify_password,
+)
+from app.exceptions import (
+    AuthenticationError,
+    ConflictError,
+    InvalidTokenError,
+    PermissionDeniedError,
+)
+from app.models.user import User, UserRole
 from app.schemas.user import TokenResponse, UserRegisterRequest, UserResponse
 
 logger = logging.getLogger(__name__)
@@ -38,10 +50,21 @@ async def register_user(
     """
     logger.info("Registering new user with email '%s'.", payload.email)
 
+    # Self-registration creates a workspace owner. The very first account on
+    # an empty system becomes the platform admin so someone can manage users.
+    existing = (await db.execute(select(func.count(User.id)))).scalar_one()
+    if existing and not get_settings().allow_self_registration:
+        raise PermissionDeniedError(
+            "Self-registration is disabled. Ask a manager or admin to create your account."
+        )
+    role = UserRole.ADMIN if existing == 0 else UserRole.MANAGER
+
     user = User(
         email=payload.email,
         full_name=payload.full_name,
         hashed_password=hash_password(payload.password),
+        role=role,
+        is_admin=role == UserRole.ADMIN,
     )
     db.add(user)
 
@@ -93,6 +116,39 @@ async def login_user(
         logger.warning("Disabled account login attempt for email '%s'.", email)
         raise AuthenticationError("This account has been deactivated.")
 
-    token, expires_in = create_access_token(subject=user.email)
     logger.info("User id=%d logged in successfully.", user.id)
-    return TokenResponse(access_token=token, expires_in=expires_in)
+    return _issue_tokens(user)
+
+
+def _issue_tokens(user: User) -> TokenResponse:
+    # ``ver`` ties the tokens to the user's current token_version; a password
+    # reset bumps it, which revokes every token issued before.
+    claims = {"ver": user.token_version or 0}
+    access, expires_in = create_access_token(subject=user.email, extra_claims=claims)
+    refresh, refresh_expires_in = create_refresh_token(subject=user.email, extra_claims=claims)
+    return TokenResponse(
+        access_token=access, expires_in=expires_in,
+        refresh_token=refresh, refresh_expires_in=refresh_expires_in,
+    )
+
+
+async def refresh_tokens(db: AsyncSession, refresh_token: str) -> TokenResponse:
+    """Exchanges a valid refresh token for a new access + refresh token pair.
+
+    The user is re-loaded so a deactivated account cannot keep renewing.
+
+    Raises:
+        InvalidTokenError: Token malformed, expired, or not a refresh token.
+        AuthenticationError: Account missing or deactivated.
+    """
+    payload = decode_refresh_token(refresh_token)
+    email = payload.get("sub")
+    if not email:
+        raise InvalidTokenError("Refresh token is missing the 'sub' claim.")
+    user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    if user is None or not user.is_active:
+        raise AuthenticationError("Account not found or deactivated.")
+    if payload.get("ver", 0) != (user.token_version or 0):
+        raise InvalidTokenError("Session was revoked by a password reset. Please sign in again.")
+    logger.info("User id=%d refreshed their session.", user.id)
+    return _issue_tokens(user)
