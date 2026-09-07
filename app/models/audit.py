@@ -59,9 +59,13 @@ class AuditAction:
     LOGIN_FAILED = "auth.login_failed"
     LOGOUT = "auth.logout"
     REGISTERED = "auth.registered"
-    PASSWORD_CHANGED = "auth.password_changed"
-    PASSWORD_RESET_REQUESTED = "auth.password_reset_requested"
-    PASSWORD_RESET_COMPLETED = "auth.password_reset_completed"
+    # Event names, not secrets: bandit flags the word "password".
+    PASSWORD_CHANGED = "auth.password_changed"  # nosec B105
+    PASSWORD_RESET_REQUESTED = "auth.password_reset_requested"  # nosec B105
+    PASSWORD_RESET_COMPLETED = "auth.password_reset_completed"  # nosec B105
+    MFA_ENABLED = "auth.mfa_enabled"
+    MFA_DISABLED = "auth.mfa_disabled"
+    MFA_FAILED = "auth.mfa_failed"
 
     # ── Users / seller profile ────────────────────────────────────────────
     USER_CREATED = "user.created"
@@ -84,6 +88,10 @@ class AuditAction:
     IRP_SUBMISSION_FAILED = "invoice.irp_submission_failed"
     IRN_CANCELLED = "invoice.irn_cancelled"
     IRN_CANCELLATION_FAILED = "invoice.irn_cancellation_failed"
+
+    # ── IRP configuration ───────────────────────────────────────────────
+    IRP_CREDENTIALS_UPDATED = "irp.credentials_updated"
+    IRP_CREDENTIALS_REMOVED = "irp.credentials_removed"
 
     # ── Documents ─────────────────────────────────────────────────────────
     DOCUMENT_UPLOADED = "document.uploaded"
@@ -129,6 +137,9 @@ class AuditEvent(Base):
             audit row can be joined to the access log.
         ip_address: Caller's address (honours ``TRUST_PROXY_HEADERS``).
         user_agent: Caller's ``User-Agent``, truncated.
+        prev_hash: ``row_hash`` of the preceding event (null for the first).
+        row_hash: SHA-256 over this row's content and ``prev_hash``; see
+            :func:`app.services.audit_service.verify_chain`.
     """
 
     __tablename__ = "audit_events"
@@ -157,6 +168,14 @@ class AuditEvent(Base):
     request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # ── Tamper evidence ─────────────────────────────────────────────────
+    # Each row's hash covers its own content *and* the previous row's hash, so
+    # altering or deleting any row breaks every hash after it. prev_hash is
+    # UNIQUE: two writers that both read the same predecessor cannot both
+    # commit, which is what keeps the chain linear under concurrency (the
+    # loser retries — see audit_service.record).
+    prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    row_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
 
     def __repr__(self) -> str:
         return (

@@ -16,7 +16,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # it is public, so signing production JWTs with it is the same as not signing
 # them at all. Rejected outside ``ENVIRONMENT=development`` (see
 # :meth:`Settings.reject_default_secret_outside_development`).
-DEV_SECRET_KEY = "dev-only-secret-key-replace-in-production-please"
+# Public by design and refused outside development (see the validator below).
+DEV_SECRET_KEY = "dev-only-secret-key-replace-in-production-please"  # nosec B105
 
 
 class Settings(BaseSettings):
@@ -39,6 +40,9 @@ class Settings(BaseSettings):
         refresh_token_in_body: Also return the refresh token in the JSON body.
         login_rate_limit_attempts: Failed/total login attempts allowed per window.
         login_rate_limit_window_seconds: Sliding window for the login limiter.
+        upload_rate_limit_attempts: OCR uploads/re-runs allowed per user per window.
+        upload_rate_limit_window_seconds: Sliding window for the upload limiter.
+        mfa_issuer: Issuer label authenticator apps display for TOTP accounts.
         password_reset_token_expire_minutes: Lifetime of forgot-password links.
         frontend_url: Origin the reset link points at (empty = caller's Origin).
         email_backend: ``console`` logs emails; ``smtp`` sends via SMTP_*.
@@ -67,6 +71,8 @@ class Settings(BaseSettings):
         ocr_enable_mkldnn: Enable oneDNN CPU acceleration (off: PaddlePaddle 3.3 bug).
         ocr_model_profile: ``tiny`` / ``fast`` (PP-OCRv6 small, default) / ``accurate``.
         ocr_cpu_threads: Inference threads; 0 = library default.
+        single_instance_ok: Allow production to start without Redis and S3,
+            for a deliberate one-instance deployment.
         log_level: Python logging level name.
         log_format: Structured JSON or human-readable text output.
         log_file: Optional path for file-based log sink.
@@ -120,6 +126,12 @@ class Settings(BaseSettings):
     # Login brute-force protection: attempts per (client IP, email) inside the window.
     login_rate_limit_attempts: int = 10
     login_rate_limit_window_seconds: int = 900
+    # OCR is the most expensive thing a user can ask for — tens of seconds of
+    # CPU per page — so uploads and re-runs are throttled per user.
+    upload_rate_limit_attempts: int = 30
+    upload_rate_limit_window_seconds: int = 600
+    # Shown in authenticator apps next to the account name.
+    mfa_issuer: str = "E-Invoice"
     # Whether X-Forwarded-For may be believed when identifying the caller.
     # Only turn this on when a reverse proxy you control sets the header and
     # strips any value the client sent: otherwise anyone can rotate the header
@@ -155,6 +167,14 @@ class Settings(BaseSettings):
     s3_access_key_id: str = ""
     s3_secret_access_key: str = ""
     s3_prefix: str = "documents"
+
+    # ── Production safety ──────────────────────────────────────────────────
+    # In production the single-process defaults below (local uploads, in-process
+    # OCR, in-memory login limiter) are refused at startup, because they are
+    # silently wrong the moment a second replica starts. Set this to run one
+    # instance on purpose — a pilot on a single VM — and accept that scaling it
+    # out later means changing configuration, not just replica count.
+    single_instance_ok: bool = False
 
     # ── Redis (shared queue + rate limiting) ───────────────────────────────
     # Empty = single-process mode: OCR runs as a FastAPI background task and the
@@ -327,6 +347,50 @@ class Settings(BaseSettings):
             raise ValueError(
                 "IRP_BACKEND=nic requires " + ", ".join(missing) + ". "
                 "Use IRP_BACKEND=mock to run without a portal account."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def refuse_unsafe_production_defaults(self) -> Settings:
+        """Makes the multi-instance configuration the default in production.
+
+        The single-process defaults are correct for one worker and quietly
+        wrong for several: a second replica cannot see the first one's uploads,
+        an OCR job dies with the process that started it, and the login limiter
+        counts per worker. Previously the README pointed this out; now the app
+        refuses to start until it is either configured for a fleet or told, in
+        so many words, that one instance is intended.
+
+        Host filtering is required outright. ``ALLOWED_HOSTS=*`` is an explicit
+        way to say "anything", which is different from forgetting.
+        """
+        if self.environment != "production":
+            return self
+
+        problems: list[str] = []
+        if not self.single_instance_ok:
+            if not self.uses_redis:
+                problems.append(
+                    "REDIS_URL is empty, so OCR jobs run in-process and die with the API, and "
+                    "login attempts are counted per worker"
+                )
+            if self.storage_backend != "s3":
+                problems.append(
+                    "STORAGE_BACKEND is 'local', so a second replica (or the worker) cannot "
+                    "read what this one stored"
+                )
+        if not self.hosts_list:
+            problems.append(
+                "ALLOWED_HOSTS is empty, so Host-header filtering is off (use '*' to allow any "
+                "host deliberately)"
+            )
+
+        if problems:
+            raise ValueError(
+                "Refusing to start in production: "
+                + "; ".join(problems)
+                + ". Configure Redis and S3-compatible storage, or set SINGLE_INSTANCE_OK=true "
+                "to run exactly one instance on purpose."
             )
         return self
 

@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
-from app.core import queue
+from app.core import queue, rate_limit
 from app.core.ocr_engine import OcrBackend, get_ocr_engine
 from app.core.permissions import Permission, require, resolve_workspace_id
 from app.database import get_db
@@ -121,6 +121,9 @@ async def upload_document(
         400 Bad Request: Not a PDF or supported image.
         413 Payload Too Large: Over ``OCR_MAX_FILE_MB``.
     """
+    # OCR is the costliest thing a user can ask for; a runaway client (or a
+    # compromised account) must not be able to pin every worker thread.
+    await rate_limit.check(f"user:{current_user.id}", kind="upload")
     settings = get_settings()
     data = await file.read()
     if not data:
@@ -247,6 +250,7 @@ async def retry(
         404 Not Found: Unknown document or missing file.
         4xx/503: The pipeline's own errors; the document is marked ``failed`` with the reason.
     """
+    await rate_limit.check(f"user:{current_user.id}", kind="upload")
     settings = get_settings()
     document, data = await document_service.read_file(db, document_id, ws)
     try:

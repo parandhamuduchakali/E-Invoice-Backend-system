@@ -4,7 +4,7 @@
 
 Every module, class and function in `app/`, as of 2026-09-07. Signatures and docstrings are read from the source, so this file is only ever as accurate as the code it was generated from — regenerate it rather than editing it.
 
-70 modules.
+78 modules.
 
 ## Modules
 
@@ -21,9 +21,11 @@ Every module, class and function in `app/`, as of 2026-09-07. Signatures and doc
 - [`app.api.v1.endpoints.ocr`](#appapiv1endpointsocr) — OCR endpoints — PDF / image upload → stored document → OpenCV clean-up → PaddleOCR text.
 - [`app.api.v1.endpoints.users`](#appapiv1endpointsusers) — User profile and workspace-member management endpoints.
 - [`app.api.v1.router`](#appapiv1router) — Top-level v1 API router that aggregates all endpoint sub-routers.
+- [`app.audit_verify`](#appaudit_verify) — Verifies the audit trail's hash chain from the command line.
 - [`app.config`](#appconfig) — Application configuration loaded from environment variables.
 - [`app.core`](#appcore) — Core security and dependency utilities.
 - [`app.core.auth_cookies`](#appcoreauth_cookies) — Delivery of refresh tokens to browsers as an HttpOnly cookie.
+- [`app.core.crypto_at_rest`](#appcorecrypto_at_rest) — Symmetric encryption for secrets that have to live in the database.
 - [`app.core.dependencies`](#appcoredependencies) — Reusable FastAPI dependency functions.
 - [`app.core.gst`](#appcoregst) — GST (India) reference data and field validators for e-invoicing.
 - [`app.core.irp`](#appcoreirp) — Invoice Registration Portal clients and the factory that picks one.
@@ -35,12 +37,14 @@ Every module, class and function in `app/`, as of 2026-09-07. Signatures and doc
 - [`app.core.mailer`](#appcoremailer) — Outbound email with two backends.
 - [`app.core.metrics`](#appcoremetrics) — Prometheus metrics.
 - [`app.core.ocr_engine`](#appcoreocr_engine) — OCR engine abstraction with a PaddleOCR implementation.
+- [`app.core.passwords`](#appcorepasswords) — The password policy, in one place.
 - [`app.core.permissions`](#appcorepermissions) — Role-based access control: roles, permissions and the matrix between them.
 - [`app.core.queue`](#appcorequeue) — Where OCR jobs go.
 - [`app.core.rate_limit`](#appcorerate_limit) — In-process sliding-window rate limiter (used to throttle login attempts).
 - [`app.core.request_context`](#appcorerequest_context) — Per-request context that is awkward to thread through call signatures.
 - [`app.core.security`](#appcoresecurity) — JWT creation/verification and password hashing utilities.
 - [`app.core.storage`](#appcorestorage) — Where uploaded documents live.
+- [`app.core.totp`](#appcoretotp) — Time-based one-time passwords (RFC 6238) for the second login factor.
 - [`app.database`](#appdatabase) — Async SQLAlchemy database engine and session factory.
 - [`app.eval`](#appeval) — Measurement for the invoice extractor.
 - [`app.eval.__main__`](#appeval__main__) — CLI for scoring the invoice extractor.
@@ -55,7 +59,9 @@ Every module, class and function in `app/`, as of 2026-09-07. Signatures and doc
 - [`app.models.client`](#appmodelsclient) — ORM model for invoice clients (billing recipients).
 - [`app.models.document`](#appmodelsdocument) — ORM model for uploaded source documents (scanned invoices sent to OCR).
 - [`app.models.invoice`](#appmodelsinvoice) — ORM models for invoices and their constituent line items.
+- [`app.models.irp_credential`](#appmodelsirp_credential) — ORM model for a workspace's own Invoice Registration Portal credentials.
 - [`app.models.password_reset`](#appmodelspassword_reset) — ORM model for single-use password reset tokens.
+- [`app.models.revoked_token`](#appmodelsrevoked_token) — ORM model for refresh tokens that must not be accepted again.
 - [`app.models.user`](#appmodelsuser) — ORM model for application users.
 - [`app.schemas`](#appschemas) — Pydantic schema package for request/response validation.
 - [`app.schemas.audit`](#appschemasaudit) — Pydantic schemas for the audit trail API.
@@ -73,7 +79,9 @@ Every module, class and function in `app/`, as of 2026-09-07. Signatures and doc
 - [`app.services.einvoice_service`](#appserviceseinvoice_service) — GST e-invoice (INV-01) payload generation and readiness validation.
 - [`app.services.invoice_fields`](#appservicesinvoice_fields) — Role-assigned extraction of the GST e-invoice field set.
 - [`app.services.invoice_service`](#appservicesinvoice_service) — Invoice management service — CRUD operations and GST tax calculations.
+- [`app.services.irp_credential_service`](#appservicesirp_credential_service) — A workspace's own Invoice Registration Portal credentials.
 - [`app.services.irp_service`](#appservicesirp_service) — Submitting invoices to the IRP and cancelling what was registered.
+- [`app.services.mfa_service`](#appservicesmfa_service) — Enrolling, verifying and disabling the second sign-in factor.
 - [`app.services.ocr_service`](#appservicesocr_service) — Document OCR pipeline: PDF → images (PyMuPDF) → clean-up (OpenCV) → text (PaddleOCR).
 - [`app.services.password_reset_service`](#appservicespassword_reset_service) — Forgot-password flow: issue a single-use reset token by email, then redeem it.
 - [`app.services.user_service`](#appservicesuser_service) — User and workspace-member management (roles, client portal users, profiles).
@@ -124,6 +132,7 @@ Routes
 GET /api/v1/audit/            Paginated event list      (audit:read)
 GET /api/v1/audit/actions     Known action values       (audit:read)
 GET /api/v1/audit/export.csv  CSV export of the filter  (audit:read)
+GET /api/v1/audit/integrity   Verify the hash chain     (audit:read, admin)
 
 Scope
 -----
@@ -144,6 +153,18 @@ async def actions(_: User = Depends(require(Permission.AUDIT_READ))) -> list[str
 ```
 
 Return every action the application records, for populating a filter menu.
+
+### `integrity`
+
+`@router.get('/integrity', response_model=AuditIntegrityResponse, summary="Verify the audit trail's hash chain")`  
+```python
+async def integrity(current_user: User = Depends(require(Permission.AUDIT_READ)), db: AsyncSession = Depends(get_db)) -> AuditIntegrityResponse
+```
+
+Recompute every row's hash and check each links to the one before.
+
+**Raises:**
+- 403 Forbidden: Not an admin.
 
 ### `list_events`
 
@@ -186,7 +207,11 @@ Routes
 POST /api/v1/auth/register          Create a new account (manager; first account = admin).
 POST /api/v1/auth/login             Authenticate; access token in the body, refresh in a cookie (rate limited).
 POST /api/v1/auth/refresh           Exchange the refresh cookie for a new token pair.
-POST /api/v1/auth/logout            Clear the refresh cookie and end the session.
+POST /api/v1/auth/logout            Revoke the refresh token, clear the cookie, end the session.
+POST /api/v1/auth/mfa/verify        Second step of sign-in for accounts with a second factor.
+POST /api/v1/auth/mfa/setup         Begin enrolling an authenticator app (signed in).
+POST /api/v1/auth/mfa/enable        Confirm enrolment with a code; returns recovery codes once.
+POST /api/v1/auth/mfa/disable       Turn the second factor off (needs a current or recovery code).
 POST /api/v1/auth/forgot-password   Email a single-use reset link (always 202; rate limited).
 POST /api/v1/auth/reset-password    Set a new password with the emailed token.
 GET  /api/v1/auth/me                Return the current authenticated user.
@@ -212,9 +237,9 @@ Create a new account.
 
 ### `login`
 
-`@router.post('/login', response_model=TokenResponse, summary='Authenticate and receive access + refresh tokens')`  
+`@router.post('/login', response_model=TokenResponse | MfaChallengeResponse, summary='Authenticate and receive access + refresh tokens')`  
 ```python
-async def login(payload: UserLoginRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)) -> TokenResponse
+async def login(payload: UserLoginRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)) -> TokenResponse | MfaChallengeResponse
 ```
 
 Authenticate with email and password.
@@ -222,6 +247,57 @@ Authenticate with email and password.
 **Raises:**
 - 401 Unauthorised: When credentials are invalid or account is inactive.
 - 429 Too Many Requests: When the limiter trips (see ``Retry-After``).
+
+### `mfa_verify`
+
+`@router.post('/mfa/verify', response_model=TokenResponse, summary='Complete sign-in with a second factor')`  
+```python
+async def mfa_verify(payload: MfaVerifyRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)) -> TokenResponse
+```
+
+Trade the challenge from ``/login`` plus a TOTP or recovery code for a session.
+
+**Raises:**
+- 401 Unauthorised: Wrong or replayed code, or an expired challenge.
+- 429 Too Many Requests: Too many attempts from one address.
+
+### `mfa_setup`
+
+`@router.post('/mfa/setup', response_model=MfaSetupResponse, summary='Begin enrolling an authenticator app')`  
+```python
+async def mfa_setup(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> MfaSetupResponse
+```
+
+Generate a seed and return it for the user's authenticator app.
+
+**Raises:**
+- 422 Unprocessable Entity: The second factor is already enabled.
+
+### `mfa_enable`
+
+`@router.post('/mfa/enable', response_model=MfaEnabledResponse, summary='Turn the second factor on')`  
+```python
+async def mfa_enable(payload: MfaCodeRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> MfaEnabledResponse
+```
+
+Confirm the authenticator produces valid codes, then require it at sign-in.
+
+**Raises:**
+- 401 Unauthorised: The code did not verify.
+- 422 Unprocessable Entity: No enrolment in progress, or already enabled.
+
+### `mfa_disable`
+
+`@router.post('/mfa/disable', status_code=status.HTTP_204_NO_CONTENT, response_model=None, response_class=Response, summary='Turn the second factor off')`  
+```python
+async def mfa_disable(payload: MfaCodeRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> Response
+```
+
+Disable the second factor. Needs a current TOTP code or a recovery code, so a stolen session alone cannot remove the protection.
+
+**Raises:**
+- 401 Unauthorised: The code did not verify.
+- 422 Unprocessable Entity: The second factor is not enabled.
 
 ### `refresh`
 
@@ -539,7 +615,11 @@ GET    /api/v1/invoices/{id}/einvoice             Build the IRP JSON payload  (e
 POST   /api/v1/invoices/{id}/einvoice/submit      File it with the IRP          (irn:record)
 POST   /api/v1/invoices/{id}/einvoice/cancel      Cancel the IRN at the IRP     (irn:record)
 POST   /api/v1/invoices/{id}/irn                  Record an IRP response by hand (irn:record)
+GET    /api/v1/invoices/{id}/einvoice/filed       The INV-01 exactly as filed   (einvoice:generate)
 GET    /api/v1/invoices/irp/status                Which IRP backend is in use   (einvoice:generate)
+GET    /api/v1/invoices/irp/credentials           This workspace's own IRP login (seller_profile:write)
+PUT    /api/v1/invoices/irp/credentials           Set it                        (seller_profile:write)
+DELETE /api/v1/invoices/irp/credentials           Remove it                     (seller_profile:write)
 
 ``client`` users are pinned to their own client: every read is filtered to it.
 
@@ -649,10 +729,55 @@ Store the IRN and acknowledgement returned by the IRP (manager / admin only).
 
 `@router.get('/irp/status', response_model=IrpStatusResponse, summary='Which Invoice Registration Portal this deployment files with')`  
 ```python
-async def irp_status(_: User = Depends(require(Permission.EINVOICE_GENERATE))) -> IrpStatusResponse
+async def irp_status(_: User = Depends(require(Permission.EINVOICE_GENERATE)), ws: int = Depends(resolve_workspace_id), db: AsyncSession = Depends(get_db)) -> IrpStatusResponse
 ```
 
-Report the configured IRP backend so the UI can be honest about it.
+Report the IRP backend this workspace files through, so the UI can be honest.
+
+### `irp_credentials`
+
+`@router.get('/irp/credentials', response_model=IrpCredentialsResponse, summary="This workspace's own IRP credentials (secrets masked)")`  
+```python
+async def irp_credentials(_: User = Depends(require(Permission.SELLER_PROFILE_WRITE)), ws: int = Depends(resolve_workspace_id), db: AsyncSession = Depends(get_db)) -> IrpCredentialsResponse
+```
+
+What is stored for this workspace; ``configured: false`` means it files through the deployment's ``IRP_*`` settings.
+
+### `set_irp_credentials`
+
+`@router.put('/irp/credentials', response_model=IrpCredentialsResponse, summary="Set this workspace's own IRP credentials")`  
+```python
+async def set_irp_credentials(payload: IrpCredentialsRequest, current_user: User = Depends(require(Permission.SELLER_PROFILE_WRITE)), ws: int = Depends(resolve_workspace_id), db: AsyncSession = Depends(get_db)) -> IrpCredentialsResponse
+```
+
+Store a portal login for this workspace, encrypted at rest.
+
+**Raises:**
+- 422 Unprocessable Entity: Invalid GSTIN or unreadable public key.
+
+### `delete_irp_credentials`
+
+`@router.delete('/irp/credentials', status_code=status.HTTP_204_NO_CONTENT, response_model=None, response_class=Response, summary="Remove this workspace's own IRP credentials")`  
+```python
+async def delete_irp_credentials(current_user: User = Depends(require(Permission.SELLER_PROFILE_WRITE)), ws: int = Depends(resolve_workspace_id), db: AsyncSession = Depends(get_db)) -> Response
+```
+
+Fall back to the deployment's ``IRP_*`` settings.
+
+**Raises:**
+- 404 Not Found: Nothing was configured for this workspace.
+
+### `filed_einvoice`
+
+`@router.get('/{invoice_id}/einvoice/filed', response_model=dict[str, Any], summary='The INV-01 exactly as it was filed with the IRP')`  
+```python
+async def filed_einvoice(invoice_id: int, current_user: User = Depends(require(Permission.EINVOICE_GENERATE)), ws: int = Depends(resolve_workspace_id), db: AsyncSession = Depends(get_db)) -> dict[str, Any]
+```
+
+The frozen document, unlike ``/einvoice`` which rebuilds from live data.
+
+**Raises:**
+- 404 Not Found: No such invoice, or it has not been registered.
 
 ### `submit_einvoice`
 
@@ -836,6 +961,23 @@ Top-level v1 API router that aggregates all endpoint sub-routers.
 
 ---
 
+## app.audit_verify
+
+*Source: `app/audit_verify.py`*
+
+Verifies the audit trail's hash chain from the command line.
+
+    python -m app.audit_verify
+
+Exit status 0 when every hashed row verifies and links to its predecessor, 1
+when the chain is broken (the first bad row and the reason are printed), so it
+can run from cron or a deploy pipeline. ``GET /api/v1/audit/integrity`` gives
+an admin the same answer over HTTP.
+
+**Module-private helpers:** `_main`
+
+---
+
 ## app.config
 
 *Source: `app/config.py`*
@@ -866,6 +1008,9 @@ Central configuration object for the E-Invoice backend.
 - refresh_token_in_body: Also return the refresh token in the JSON body.
 - login_rate_limit_attempts: Failed/total login attempts allowed per window.
 - login_rate_limit_window_seconds: Sliding window for the login limiter.
+- upload_rate_limit_attempts: OCR uploads/re-runs allowed per user per window.
+- upload_rate_limit_window_seconds: Sliding window for the upload limiter.
+- mfa_issuer: Issuer label authenticator apps display for TOTP accounts.
 - password_reset_token_expire_minutes: Lifetime of forgot-password links.
 - frontend_url: Origin the reset link points at (empty = caller's Origin).
 - email_backend: ``console`` logs emails; ``smtp`` sends via SMTP_*.
@@ -894,6 +1039,8 @@ Central configuration object for the E-Invoice backend.
 - ocr_enable_mkldnn: Enable oneDNN CPU acceleration (off: PaddlePaddle 3.3 bug).
 - ocr_model_profile: ``tiny`` / ``fast`` (PP-OCRv6 small, default) / ``accurate``.
 - ocr_cpu_threads: Inference threads; 0 = library default.
+- single_instance_ok: Allow production to start without Redis and S3,
+- for a deliberate one-instance deployment.
 - log_level: Python logging level name.
 - log_format: Structured JSON or human-readable text output.
 - log_file: Optional path for file-based log sink.
@@ -916,6 +1063,9 @@ refresh_cookie_secure: bool | None
 refresh_token_in_body: bool
 login_rate_limit_attempts: int
 login_rate_limit_window_seconds: int
+upload_rate_limit_attempts: int
+upload_rate_limit_window_seconds: int
+mfa_issuer: str
 trust_proxy_headers: bool
 password_reset_token_expire_minutes: int
 frontend_url: str
@@ -934,6 +1084,7 @@ s3_region: str
 s3_access_key_id: str
 s3_secret_access_key: str
 s3_prefix: str
+single_instance_ok: bool
 redis_url: str
 queue_name: str
 job_timeout_seconds: int
@@ -1041,6 +1192,15 @@ def require_irp_credentials_for_the_live_backend(self) -> Settings
 ```
 
 Refuses to start with ``IRP_BACKEND=nic`` and nothing to log in with.
+
+#### `refuse_unsafe_production_defaults`
+
+`@model_validator(mode='after')`  
+```python
+def refuse_unsafe_production_defaults(self) -> Settings
+```
+
+Makes the multi-instance configuration the default in production.
 
 #### `is_production`
 
@@ -1152,6 +1312,63 @@ The refresh token the caller presented.
 - InvalidTokenError: When neither source carried one.  Reported as a 401
 - rather than a 422 because "your session is over, sign in again" is
 - what actually happened.
+
+---
+
+## app.core.crypto_at_rest
+
+*Source: `app/core/crypto_at_rest.py`*
+
+Symmetric encryption for secrets that have to live in the database.
+
+Two things need it: a user's TOTP seed, and a workspace's IRP portal password
+and client secret. Neither can be hashed — both have to be read back — and
+neither should be readable by whoever gets a copy of the database.
+
+The key is derived from ``SECRET_KEY``, which the deployment already has to
+protect. That is a deliberate choice over a second secret: one more value to
+rotate and lose is not more security, and a leaked ``SECRET_KEY`` already lets
+an attacker mint any session they like. Rotating ``SECRET_KEY`` therefore
+invalidates every stored ciphertext as well as every token; :func:`decrypt`
+raises :class:`CipherError` and the owner re-enters the value.
+
+Fernet (AES-128-CBC + HMAC-SHA256, versioned, with a timestamp) is used
+because it is the boring, authenticated, hard-to-misuse primitive in the
+``cryptography`` package this project already depends on.
+
+### `class CipherError`(ValueError)
+
+The ciphertext could not be decrypted — wrong key, or tampered.
+
+### `encrypt`
+
+```python
+def encrypt(plaintext: str) -> str
+```
+
+Encrypts a string for storage. The result is URL-safe base64 text.
+
+### `decrypt`
+
+```python
+def decrypt(ciphertext: str) -> str
+```
+
+Reverses :func:`encrypt`.
+
+**Raises:**
+- CipherError: When the value was encrypted under a different
+- ``SECRET_KEY`` or has been altered.
+
+### `mask`
+
+```python
+def mask(secret: str | None, *, keep: int = 4) -> str | None
+```
+
+Shows the tail of a secret so a user can recognise it without seeing it.
+
+**Module-private helpers:** `_fernet`
 
 ---
 
@@ -1379,13 +1596,24 @@ The process-wide IRP client, built on first use.
 **Raises:**
 - IrpConfigurationError: ``IRP_BACKEND=nic`` with incomplete settings.
 
+### `get_irp_client_for_workspace`
+
+```python
+async def get_irp_client_for_workspace(db: Any, workspace_id: int) -> tuple[IrpClient, bool]
+```
+
+The client a workspace files through, and whether it is that workspace's own.
+
+**Returns:**
+- ``(client, workspace_specific)``.
+
 ### `reset_irp_client`
 
 ```python
 async def reset_irp_client() -> None
 ```
 
-Closes and forgets the cached client (shutdown, and between tests).
+Closes and forgets the cached clients (shutdown, and between tests).
 
 ---
 
@@ -2180,6 +2408,39 @@ Returns the shared OCR backend, or raises 503 if it cannot run.
 
 ---
 
+## app.core.passwords
+
+*Source: `app/core/passwords.py`*
+
+The password policy, in one place.
+
+Applied wherever a password is set — registration, a manager creating a
+member, a manager resetting one, self-service change, and the emailed reset —
+so the rule cannot differ by route.
+
+The policy is length plus a short denylist, not character-class rules. NIST
+SP 800-63B is clear that composition rules ("one uppercase, one symbol") make
+passwords predictably worse, and that the two checks that matter are minimum
+length and rejecting passwords that are known to be common. The denylist here
+is deliberately short: it catches the passwords an attacker tries *first*,
+which is where nearly all of the protection lies. A breach-corpus check (Have I
+Been Pwned's k-anonymity API) would be the next step and is an external call.
+
+### `validate_password`
+
+```python
+def validate_password(password: str, *, email: str | None = None) -> None
+```
+
+Raises ``ValueError`` describing the first rule the password breaks.
+
+**Args:**
+- password: The candidate, as typed.
+- email: The account's address, when known — the local part is refused
+- as a password because it is the first thing anyone would try.
+
+---
+
 ## app.core.permissions
 
 *Source: `app/core/permissions.py`*
@@ -2374,10 +2635,10 @@ Forgets everything (tests).
 ### `login_limiter`
 
 ```python
-def login_limiter() -> SlidingWindowLimiter
+def login_limiter(kind: str = 'login') -> SlidingWindowLimiter
 ```
 
-Process-wide limiter for ``POST /auth/login``, built from settings on first use.
+Process-wide limiter of the given kind, built from settings on first use.
 
 ### `class RedisSlidingWindowLimiter`
 
@@ -2420,10 +2681,16 @@ Forgets every key in this namespace (tests).
 ### `check`
 
 ```python
-async def check(key: str) -> None
+async def check(key: str, *, kind: str = 'login') -> None
 ```
 
 Records an attempt against ``key``, raising when it is over the limit.
+
+**Args:**
+- key: What is being counted — ``ip|email`` for logins, ``user:<id>``
+- for uploads. Kinds keep separate counters, so the same string
+- under two kinds never collides.
+- kind: ``login`` or ``upload``; sized independently in settings.
 
 **Raises:**
 - RateLimitedError: With ``retry_after`` seconds.
@@ -2431,7 +2698,7 @@ Records an attempt against ``key``, raising when it is over the limit.
 ### `reset`
 
 ```python
-async def reset(key: str) -> None
+async def reset(key: str, *, kind: str = 'login') -> None
 ```
 
 Clears a key's attempts (after a successful login).
@@ -2442,9 +2709,9 @@ Clears a key's attempts (after a successful login).
 async def reset_redis_limiter() -> None
 ```
 
-Drops the cached Redis limiter (tests, and after a settings change).
+Drops the cached Redis limiters (tests, and after a settings change).
 
-**Module-private helpers:** `_limiter`
+**Module-private helpers:** `_limits`, `_limiter`, `_redis_errors`, `_call`
 
 ---
 
@@ -2715,6 +2982,86 @@ def reset_storage_cache() -> None
 ```
 
 Forgets the cached backend (tests change settings between cases).
+
+---
+
+## app.core.totp
+
+*Source: `app/core/totp.py`*
+
+Time-based one-time passwords (RFC 6238) for the second login factor.
+
+Implemented directly rather than pulling in a library: the algorithm is
+thirty lines of HMAC, and every authenticator app — Google Authenticator,
+Authy, 1Password, Aegis — implements exactly this, with SHA-1, six digits and a
+thirty-second step. Anything more configurable would just be more to get wrong.
+
+Verification accepts the previous and next step as well as the current one,
+so a phone whose clock is up to thirty seconds off still works. Replays are
+prevented one level up: :mod:`app.services.mfa_service` refuses a code whose
+step has already been accepted for that user.
+
+### `new_secret`
+
+```python
+def new_secret() -> str
+```
+
+A fresh 160-bit seed, base32 encoded the way authenticator apps expect.
+
+### `current_step`
+
+```python
+def current_step(now: float | None = None) -> int
+```
+
+The 30-second step a timestamp falls in.
+
+### `code`
+
+```python
+def code(secret: str, now: float | None = None) -> str
+```
+
+The code an authenticator shows right now. Used by tests and enrolment.
+
+### `verify`
+
+```python
+def verify(secret: str, candidate: str, now: float | None = None) -> int | None
+```
+
+Checks a submitted code against the current step and its neighbours.
+
+**Returns:**
+- The step the code matched, so the caller can refuse a replay of the
+- same step — or None when it matched nothing.
+
+### `otpauth_url`
+
+```python
+def otpauth_url(secret: str, *, account: str, issuer: str) -> str
+```
+
+The URL an authenticator app enrols from (usually shown as a QR code).
+
+### `new_recovery_codes`
+
+```python
+def new_recovery_codes() -> list[str]
+```
+
+One-time codes for when the phone is lost. Shown once, stored hashed.
+
+### `hash_recovery_code`
+
+```python
+def hash_recovery_code(code_text: str) -> str
+```
+
+Recovery codes are stored like passwords: only their hash.
+
+**Module-private helpers:** `_code_at`
 
 ---
 
@@ -3415,6 +3762,9 @@ One recorded business event: who did what, to which record, when.
 - audit row can be joined to the access log.
 - ip_address: Caller's address (honours ``TRUST_PROXY_HEADERS``).
 - user_agent: Caller's ``User-Agent``, truncated.
+- prev_hash: ``row_hash`` of the preceding event (null for the first).
+- row_hash: SHA-256 over this row's content and ``prev_hash``; see
+- :func:`app.services.audit_service.verify_chain`.
 
 ```python
 id: Mapped[int]
@@ -3431,6 +3781,8 @@ changes: Mapped[dict[str, Any] | None]
 request_id: Mapped[str | None]
 ip_address: Mapped[str | None]
 user_agent: Mapped[str | None]
+prev_hash: Mapped[str | None]
+row_hash: Mapped[str | None]
 ```
 
 **Module-private helpers:** `_reject_update`, `_reject_delete`
@@ -3638,6 +3990,7 @@ A single invoice document owned by a user and addressed to a client.
 - irn_cancelled_at: When the IRN was cancelled, if it was.
 - irn_cancel_reason: Cancellation reason code (1-4).
 - irn_cancel_remarks: Free-text cancellation remark sent to the portal.
+- irp_payload: The INV-01 document as filed, frozen at registration.
 - notes: Free-form notes visible to the client.
 - terms: Payment terms and conditions.
 - created_at: UTC timestamp of record creation.
@@ -3680,6 +4033,7 @@ irp_submitted_at: Mapped[datetime | None]
 irn_cancelled_at: Mapped[datetime | None]
 irn_cancel_reason: Mapped[str | None]
 irn_cancel_remarks: Mapped[str | None]
+irp_payload: Mapped[dict | None]
 notes: Mapped[str | None]
 terms: Mapped[str | None]
 created_at: Mapped[datetime]
@@ -3734,6 +4088,45 @@ invoice: Mapped[Invoice]
 
 ---
 
+## app.models.irp_credential
+
+*Source: `app/models/irp_credential.py`*
+
+ORM model for a workspace's own Invoice Registration Portal credentials.
+
+### `class IrpCredential`(Base)
+
+Portal credentials belonging to one workspace.
+
+**Attributes:**
+- workspace_id: The owner (manager/admin) this belongs to; one per workspace.
+- base_url: Portal root — sandbox or production.
+- client_id: GSP / API client id.
+- client_secret_enc: Client secret, encrypted at rest.
+- username: Portal API user for the taxpayer.
+- password_enc: Portal API password, encrypted at rest.
+- gstin: The GSTIN these credentials act for; must match the seller's.
+- public_key_pem: NIC's public key or certificate, PEM.
+- updated_by_id: Who last set these.
+- created_at / updated_at: Bookkeeping.
+
+```python
+id: Mapped[int]
+workspace_id: Mapped[int]
+base_url: Mapped[str]
+client_id: Mapped[str]
+client_secret_enc: Mapped[str]
+username: Mapped[str]
+password_enc: Mapped[str]
+gstin: Mapped[str]
+public_key_pem: Mapped[str]
+updated_by_id: Mapped[int | None]
+created_at: Mapped[datetime]
+updated_at: Mapped[datetime | None]
+```
+
+---
+
 ## app.models.password_reset
 
 *Source: `app/models/password_reset.py`*
@@ -3759,6 +4152,34 @@ token_hash: Mapped[str]
 expires_at: Mapped[datetime]
 used_at: Mapped[datetime | None]
 created_at: Mapped[datetime]
+```
+
+---
+
+## app.models.revoked_token
+
+*Source: `app/models/revoked_token.py`*
+
+ORM model for refresh tokens that must not be accepted again.
+
+### `class RevokedRefreshToken`(Base)
+
+A refresh token that has been spent or revoked.
+
+**Attributes:**
+- jti: The token's unique id claim; the primary key, so two concurrent
+- attempts to spend the same token cannot both succeed.
+- user_id: Who the token belonged to.
+- expires_at: When the token expires on its own and the row can go.
+- reason: ``rotated`` or ``logout``, for the audit trail's benefit.
+- revoked_at: When the row was written.
+
+```python
+jti: Mapped[str]
+user_id: Mapped[int]
+expires_at: Mapped[datetime]
+reason: Mapped[str]
+revoked_at: Mapped[datetime]
 ```
 
 ---
@@ -3830,6 +4251,10 @@ location: Mapped[str | None]
 pincode: Mapped[str | None]
 state_code: Mapped[str | None]
 phone: Mapped[str | None]
+totp_secret_enc: Mapped[str | None]
+mfa_enabled: Mapped[bool]
+mfa_recovery_hashes: Mapped[list[str] | None]
+mfa_last_step: Mapped[int | None]
 invoices: Mapped[list[Invoice]]
 clients: Mapped[list[Client]]
 ```
@@ -3909,6 +4334,25 @@ total: int
 page: int
 size: int
 pages: int
+```
+
+### `class AuditIntegrityResponse`(BaseModel)
+
+Result of verifying the audit trail's hash chain.
+
+**Attributes:**
+- checked: Rows examined.
+- hashed: Rows carrying a hash (rows written before the chain existed do not).
+- intact: True when every hashed row verifies and links to its predecessor.
+- broken_at: Id of the first failing row, or null.
+- reason: What was wrong with it, or null.
+
+```python
+checked: int
+hashed: int
+intact: bool
+broken_at: int | None
+reason: str | None
 ```
 
 ---
@@ -4307,8 +4751,53 @@ backend: str
 live: bool
 base_url: str
 gstin: str
+workspace_credentials: bool
 cancel_window_hours: int
 cancel_reasons: dict[str, str]
+```
+
+### `class IrpCredentialsRequest`(BaseModel)
+
+Payload for PUT /api/v1/invoices/irp/credentials.
+
+**Attributes:**
+- base_url: Portal root — the NIC sandbox or production, or a GSP proxy.
+- client_id / client_secret: GSP or API credentials.
+- username / password: Portal API user for the taxpayer.
+- gstin: The GSTIN these credentials act for; must be the seller's.
+- public_key_pem: NIC's public key or certificate, PEM text.
+
+```python
+base_url: str
+client_id: str
+client_secret: str
+username: str
+password: str
+gstin: str
+public_key_pem: str
+```
+
+### `class IrpCredentialsResponse`(BaseModel)
+
+What is stored for the workspace, secrets masked.
+
+**Attributes:**
+- configured: False when the workspace uses the deployment's settings.
+- decryptable: False when ``SECRET_KEY`` was rotated since these were
+- saved and they have to be entered again.
+- client_secret_masked / password_masked: The last characters only.
+
+```python
+configured: bool
+decryptable: bool
+base_url: str | None
+client_id: str | None
+client_secret_masked: str | None
+username: str | None
+password_masked: str | None
+gstin: str | None
+public_key_present: bool
+updated_at: datetime | None
 ```
 
 ---
@@ -5046,7 +5535,19 @@ def normalise_email(value: str) -> str
 
 Lower-cases and trims an address so it identifies exactly one account.
 
-### `class UserRegisterRequest`(BaseModel)
+### `class _PasswordPolicy`
+
+Shared validators: the policy in :mod:`app.core.passwords`, with the account's email as context where the model has one.
+
+#### `_password_policy`
+
+`@field_validator('password', 'new_password', check_fields=False)`  
+`@classmethod`  
+```python
+def _password_policy(cls, value: str | None, info: ValidationInfo) -> str | None
+```
+
+### `class UserRegisterRequest`(_PasswordPolicy, BaseModel)
 
 Payload for POST /api/v1/auth/register.
 
@@ -5146,7 +5647,7 @@ def _state(cls, v: str | None) -> str | None
 def _gstin_matches_state(self) -> UserUpdateRequest
 ```
 
-### `class UserCreateRequest`(BaseModel)
+### `class UserCreateRequest`(_PasswordPolicy, BaseModel)
 
 Payload for POST /api/v1/users/ — a manager/admin adds a member.
 
@@ -5173,7 +5674,7 @@ client_id: int | None
 def _client_role_needs_client(self) -> UserCreateRequest
 ```
 
-### `class UserAdminUpdateRequest`(BaseModel)
+### `class UserAdminUpdateRequest`(_PasswordPolicy, BaseModel)
 
 Payload for PATCH /api/v1/users/{id} — change a member's role, client, status or password.
 
@@ -5192,7 +5693,7 @@ full_name: str | None
 password: str | None
 ```
 
-### `class PasswordChangeRequest`(BaseModel)
+### `class PasswordChangeRequest`(_PasswordPolicy, BaseModel)
 
 Payload for POST /api/v1/users/me/password.
 
@@ -5252,7 +5753,7 @@ Payload for POST /api/v1/auth/forgot-password.
 email: NormalisedEmail
 ```
 
-### `class ResetPasswordRequest`(BaseModel)
+### `class ResetPasswordRequest`(_PasswordPolicy, BaseModel)
 
 Payload for POST /api/v1/auth/reset-password.
 
@@ -5279,6 +5780,7 @@ Public representation of a user account including role and GST seller profile.
 - organization_id: Workspace owner id for members; null for owners.
 - client_id: Client record for ``client`` users; null otherwise.
 - created_at: UTC datetime of account creation.
+- mfa_enabled: Whether sign-in requires a second factor.
 - legal_name, trade_name, gstin, address1, address2, location, pincode,
 - state_code, phone: GST seller profile (null until configured).
 
@@ -5292,6 +5794,7 @@ role: UserRole
 organization_id: int | None
 client_id: int | None
 created_at: datetime
+mfa_enabled: bool
 legal_name: str | None
 trade_name: str | None
 gstin: str | None
@@ -5301,6 +5804,65 @@ location: str | None
 pincode: str | None
 state_code: str | None
 phone: str | None
+```
+
+### `class MfaChallengeResponse`(BaseModel)
+
+What ``POST /auth/login`` returns for an account with a second factor.
+
+**Attributes:**
+- mfa_required: Always true; lets a client tell this apart from a
+- :class:`TokenResponse` without inspecting field names.
+- mfa_token: Short-lived proof that the password step passed. Opens
+- nothing but ``POST /auth/mfa/verify``.
+- expires_in: Seconds the client has to complete the second step.
+
+```python
+mfa_required: bool
+mfa_token: str
+expires_in: int
+```
+
+### `class MfaVerifyRequest`(BaseModel)
+
+Payload for POST /api/v1/auth/mfa/verify.
+
+```python
+mfa_token: str
+code: str
+```
+
+### `class MfaCodeRequest`(BaseModel)
+
+A single code, for enabling or disabling the second factor.
+
+```python
+code: str
+```
+
+### `class MfaSetupResponse`(BaseModel)
+
+Enrolment material for an authenticator app.
+
+**Attributes:**
+- secret: The base32 seed, for manual entry.
+- otpauth_url: The same, as the URL authenticator apps scan from a QR code.
+
+```python
+secret: str
+otpauth_url: str
+```
+
+### `class MfaEnabledResponse`(BaseModel)
+
+Returned once, when the second factor is turned on.
+
+**Attributes:**
+- recovery_codes: One-time codes for when the device is lost. Stored only
+- as hashes, so this is the only time they can be shown.
+
+```python
+recovery_codes: list[str]
 ```
 
 ---
@@ -5407,6 +5969,42 @@ async def record_detached(*, action: str, entity_type: str, summary: str, actor:
 
 Records an event in its own session and commits it immediately.
 
+### `compute_row_hash`
+
+```python
+def compute_row_hash(row: AuditEvent) -> str
+```
+
+SHA-256 over the row's content and its predecessor's hash, canonically.
+
+### `class ChainReport`
+
+Result of walking the chain.
+
+**Attributes:**
+- checked: Rows examined.
+- hashed: Rows that carry a hash (rows written before the chain existed
+- do not, and are reported rather than failed).
+- intact: True when every hashed row verifies and links to its predecessor.
+- broken_at: Id of the first row that failed, or None.
+- reason: What was wrong with it, or None.
+
+```python
+checked: int
+hashed: int
+intact: bool
+broken_at: int | None
+reason: str | None
+```
+
+### `verify_chain`
+
+```python
+async def verify_chain(db: AsyncSession) -> ChainReport
+```
+
+Recomputes every row's hash and checks each links to the one before.
+
 ### `list_events`
 
 ```python
@@ -5435,7 +6033,7 @@ async def export_csv(db: AsyncSession, *, workspace_id: int | None, action: str 
 
 Renders matching events as CSV, oldest first (reading order).
 
-**Module-private helpers:** `_compact`, `_row`, `_conditions`, `_describe`
+**Module-private helpers:** `_compact`, `_row`, `_latest_hash`, `_append`, `_conditions`, `_describe`
 
 ---
 
@@ -5469,10 +6067,10 @@ Creates a new user account.
 ### `login_user`
 
 ```python
-async def login_user(db: AsyncSession, email: str, password: str) -> TokenResponse
+async def login_user(db: AsyncSession, email: str, password: str) -> TokenResponse | MfaChallengeResponse
 ```
 
-Authenticates a user and issues a JWT access token.
+Authenticates a user and issues a session — or a second-factor challenge.
 
 **Args:**
 - db: Active database session.
@@ -5480,11 +6078,30 @@ Authenticates a user and issues a JWT access token.
 - password: The plaintext password to verify.
 
 **Returns:**
-- A :class:`~app.schemas.user.TokenResponse` containing the access token.
+- A :class:`~app.schemas.user.TokenResponse` when the account has no
+- second factor; otherwise a :class:`~app.schemas.user.MfaChallengeResponse`
+- whose token the client trades, together with a TOTP code, at
+- ``POST /auth/mfa/verify``. The password step alone never yields a session
+- for an MFA-enabled account.
 
 **Raises:**
 - AuthenticationError: When the credentials are invalid or the account
 - is inactive.
+
+### `complete_mfa_login`
+
+```python
+async def complete_mfa_login(db: AsyncSession, mfa_token: str, code: str) -> tuple[TokenResponse, User, str]
+```
+
+Second step of sign-in for an MFA-enabled account.
+
+**Returns:**
+- ``(tokens, user, kind)`` where ``kind`` is ``totp`` or ``recovery``.
+
+**Raises:**
+- InvalidTokenError: The challenge token is missing, wrong, or expired.
+- AuthenticationError: Wrong code, replayed code, or account deactivated.
 
 ### `load_user`
 
@@ -5511,6 +6128,24 @@ Exchanges a valid refresh token for a new access + refresh token pair.
 **Raises:**
 - InvalidTokenError: Token malformed, expired, or not a refresh token.
 - AuthenticationError: Account missing or deactivated.
+
+### `revoke_refresh_token`
+
+```python
+async def revoke_refresh_token(db: AsyncSession, refresh_token: str) -> User | None
+```
+
+Revokes a presented refresh token on sign-out.
+
+### `prune_revoked_tokens`
+
+```python
+async def prune_revoked_tokens(db: AsyncSession) -> int
+```
+
+Deletes revocation rows for tokens that have expired on their own.
+
+**Module-private helpers:** `_spend_refresh_token`
 
 ---
 
@@ -6421,6 +7056,58 @@ Returns aggregated invoice statistics for the dashboard.
 
 ---
 
+## app.services.irp_credential_service
+
+*Source: `app/services/irp_credential_service.py`*
+
+A workspace's own Invoice Registration Portal credentials.
+
+The deployment-wide ``IRP_*`` settings serve one company. A row in
+``irp_credentials`` lets a workspace file under its own GSTIN with its own GSP
+login instead, which is what a multi-tenant deployment needs. Secrets are
+encrypted at rest and never returned in clear — the read model shows the tail
+of each so the owner can recognise what is stored.
+
+### `get`
+
+```python
+async def get(db: AsyncSession, workspace_id: int) -> IrpCredential | None
+```
+
+The workspace's credentials row, or None when it uses the deployment's.
+
+### `to_response`
+
+```python
+def to_response(row: IrpCredential | None) -> IrpCredentialsResponse
+```
+
+The read model: everything but the secrets, and the secrets masked.
+
+### `upsert`
+
+```python
+async def upsert(db: AsyncSession, workspace_id: int, payload: IrpCredentialsRequest, *, actor_id: int) -> IrpCredential
+```
+
+Creates or replaces the workspace's credentials.
+
+**Raises:**
+- BusinessRuleError: Invalid GSTIN, or an unreadable public key.
+
+### `remove`
+
+```python
+async def remove(db: AsyncSession, workspace_id: int) -> None
+```
+
+Deletes the workspace's credentials; it falls back to the deployment's.
+
+**Raises:**
+- NotFoundError: Nothing was configured.
+
+---
+
 ## app.services.irp_service
 
 *Source: `app/services/irp_service.py`*
@@ -6493,6 +7180,109 @@ Cancels a registered IRN at the portal and records the cancellation.
 - IrpRejectedError / IrpUnavailableError: As :func:`submit`.
 
 **Module-private helpers:** `_acknowledged_at`, `_apply`
+
+---
+
+## app.services.mfa_service
+
+*Source: `app/services/mfa_service.py`*
+
+Enrolling, verifying and disabling the second sign-in factor.
+
+Flow
+----
+1. ``begin_enrolment`` — a provisional seed is generated and stored encrypted;
+   the user is shown it as a QR code. Nothing changes about their sign-in yet.
+2. ``confirm_enrolment`` — the user types the code their app shows. If it
+   verifies, MFA is on and eight one-time recovery codes are returned **once**.
+3. Sign-in — :func:`app.services.auth_service.login_user` finds ``mfa_enabled``
+   and hands back a short-lived challenge token instead of a session;
+   ``complete_challenge`` trades challenge + code for the session.
+4. ``disable`` — needs a current code or a recovery code, so a stolen session
+   alone cannot turn the second factor off.
+
+Replays: a TOTP code is valid for its thirty-second step (plus one either side
+for clock drift). Accepting the same step twice would let a shoulder-surfer
+reuse a code within that window, so the last accepted step is stored and a
+code from a step at or before it is refused.
+
+### `begin_enrolment`
+
+```python
+def begin_enrolment(user: User) -> tuple[str, str]
+```
+
+Generates a provisional seed for the user and returns it for display.
+
+**Returns:**
+- ``(secret, otpauth_url)`` — the base32 seed for manual entry and the
+- URL to render as a QR code.
+
+**Raises:**
+- BusinessRuleError: MFA is already on; disable it first to re-enrol.
+
+### `confirm_enrolment`
+
+```python
+def confirm_enrolment(user: User, code: str) -> list[str]
+```
+
+Turns MFA on after the user proves their app is producing valid codes.
+
+**Returns:**
+- The recovery codes, in clear, for the user to store. They are kept
+- only as hashes, so this is the one time they can be shown.
+
+### `verify_second_factor`
+
+```python
+def verify_second_factor(user: User, code: str) -> str
+```
+
+Accepts either a TOTP code or a recovery code.
+
+**Returns:**
+- ``"totp"`` or ``"recovery"`` — which kind was used, for the audit trail.
+
+**Raises:**
+- AuthenticationError: Neither matched.
+
+### `disable`
+
+```python
+def disable(user: User, code: str) -> None
+```
+
+Turns MFA off. Requires a valid current code or recovery code.
+
+### `issue_challenge`
+
+```python
+def issue_challenge(user: User) -> tuple[str, int]
+```
+
+A short-lived token proving the password step passed.
+
+### `email_from_challenge`
+
+```python
+def email_from_challenge(token: str) -> str
+```
+
+The account a challenge token belongs to.
+
+**Raises:**
+- InvalidTokenError: Not an ``mfa`` token, or expired.
+
+### `complete_challenge`
+
+```python
+async def complete_challenge(db: AsyncSession, user: User, code: str) -> str
+```
+
+Second step of sign-in: verifies the code and returns which kind matched.
+
+**Module-private helpers:** `_secret_of`, `_accept_code`, `_consume_recovery_code`
 
 ---
 

@@ -1,24 +1,34 @@
-# Local production-shaped stack: PostgreSQL instead of the SQLite dev file (so
-# money columns get real NUMERIC storage), Redis for the shared job queue and
-# rate limiter, MinIO for shared object storage, and a separate OCR worker.
+# Production-shaped stack: Caddy terminating TLS in front, PostgreSQL instead of
+# the SQLite dev file (so money columns get real NUMERIC storage), Redis for the
+# shared job queue and rate limiter, MinIO for shared object storage, and a
+# separate OCR worker.
 #
-#   export SECRET_KEY=$(python -c "import secrets;print(secrets.token_urlsafe(48))")
-#   docker compose up --build
+# Every credential comes from .env — there are no passwords in this file. Copy
+# .env.example, fill the "Docker Compose" section, then:
+#
+#   docker compose up --build -d
+#   open https://localhost      (or https://$SITE_ADDRESS)
+#
+# Only Caddy is published to the host. The API is reachable solely through it,
+# which is what makes TRUST_PROXY_HEADERS=true safe: Caddy overwrites whatever
+# X-Forwarded-For a client sent with the address it actually saw.
 #
 # The api and worker containers share nothing but Redis, Postgres and MinIO —
 # which is the point: scale `worker` to soak up a document backlog without
 # touching web capacity, and either can restart without losing a job.
+#
+# Backups: deploy/backup.sh and deploy/restore.sh. CI restores what it backs up.
 services:
   db:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: einvoice
-      POSTGRES_PASSWORD: einvoice
-      POSTGRES_DB: einvoice
+      POSTGRES_USER: ${POSTGRES_USER:-einvoice}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-einvoice}
     volumes:
       - db-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U einvoice"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-einvoice}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -40,12 +50,14 @@ services:
     image: minio/minio
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
-      MINIO_ROOT_USER: einvoice
-      MINIO_ROOT_PASSWORD: einvoice-secret
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-einvoice}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
     volumes:
       - minio-data:/data
+    # The admin console stays on the loopback interface: it is a root login to
+    # every uploaded invoice, and nothing outside this host needs it.
     ports:
-      - "9001:9001"
+      - "127.0.0.1:9001:9001"
     healthcheck:
       test: ["CMD", "mc", "ready", "local"]
       interval: 5s
@@ -58,9 +70,13 @@ services:
     depends_on:
       minio:
         condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-einvoice}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      S3_BUCKET: ${S3_BUCKET:-einvoice-documents}
     entrypoint: >
-      sh -c "mc alias set local http://minio:9000 einvoice einvoice-secret &&
-             mc mb --ignore-existing local/einvoice-documents"
+      sh -c "mc alias set local http://minio:9000 \"$$MINIO_ROOT_USER\" \"$$MINIO_ROOT_PASSWORD\" &&
+             mc mb --ignore-existing local/$$S3_BUCKET"
 
   api:
     build: .
@@ -71,16 +87,25 @@ services:
         condition: service_healthy
     environment:
       # asyncpg, not psycopg: the app uses an async engine throughout.
-      DATABASE_URL: postgresql+asyncpg://einvoice:einvoice@db:5432/einvoice
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-einvoice}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-einvoice}
       ENVIRONMENT: production
-      # Generated per run so the container never starts on the repo's public
-      # development key, which the app refuses outside development anyway.
-      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY, e.g. export SECRET_KEY=$(python -c "import secrets;print(secrets.token_urlsafe(48))")}
-      ALLOWED_HOSTS: localhost,127.0.0.1
-      ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      # The app refuses to start on the repo's public development key outside
+      # development, so this has to be a real one.
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in .env, e.g. python -c "import secrets;print(secrets.token_urlsafe(48))"}
+      # Caddy preserves the client's Host header, so the API sees the site
+      # address. Required in production; the app will not start with it empty.
+      ALLOWED_HOSTS: ${SITE_ADDRESS:-localhost},127.0.0.1
+      # The SPA is served by the API itself from FRONTEND_DIST, so the browser
+      # is same-origin and CORS is only needed for a separate Vite dev server.
+      ALLOWED_ORIGINS: https://${SITE_ADDRESS:-localhost},http://localhost:5173,http://127.0.0.1:5173
+      # Serve the built frontend from the same origin. Build it with
+      # `npm run build` in the frontend repo and point FRONTEND_DIST_PATH at its
+      # dist/; an empty directory simply leaves the API-only behaviour.
+      FRONTEND_DIST: /app/frontend
       LOG_FORMAT: json
-      # Behind compose there is no trusted proxy rewriting this header.
-      TRUST_PROXY_HEADERS: "false"
+      # Safe only because the API is not published: every request arrives via
+      # Caddy, which replaces the client-supplied X-Forwarded-For.
+      TRUST_PROXY_HEADERS: "true"
       # Shared queue + rate limiter: with this set the API only enqueues, and
       # login attempts are counted once for the whole fleet rather than per worker.
       REDIS_URL: redis://redis:6379/0
@@ -88,15 +113,18 @@ services:
       # able to read what the API just stored.
       STORAGE_BACKEND: s3
       S3_ENDPOINT_URL: http://minio:9000
-      S3_BUCKET: einvoice-documents
-      S3_ACCESS_KEY_ID: einvoice
-      S3_SECRET_ACCESS_KEY: einvoice-secret
+      S3_BUCKET: ${S3_BUCKET:-einvoice-documents}
+      S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-einvoice}
+      S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
       S3_REGION: us-east-1
-    ports:
-      - "8000:8000"
+    # Not published. Reach the API through Caddy; for a debugging session,
+    # `docker compose exec api curl http://127.0.0.1:8000/ready`.
+    expose:
+      - "8000"
     volumes:
       # PaddleOCR downloads ~20 MB of weights on first use; keep them.
       - models:/home/einvoice/.paddlex
+      - ${FRONTEND_DIST_PATH:-./frontend-dist}:/app/frontend:ro
 
   # OCR runs here, not in the API. Scale with: docker compose up -d --scale worker=3
   worker:
@@ -110,22 +138,51 @@ services:
       minio-init:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgresql+asyncpg://einvoice:einvoice@db:5432/einvoice
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-einvoice}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-einvoice}
       ENVIRONMENT: production
-      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY, e.g. export SECRET_KEY=$(python -c "import secrets;print(secrets.token_urlsafe(48))")}
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in .env}
+      # The worker serves no HTTP, but the settings object is shared and
+      # production requires a value; "*" is an explicit choice, not an omission.
+      ALLOWED_HOSTS: "*"
       LOG_FORMAT: json
       REDIS_URL: redis://redis:6379/0
       STORAGE_BACKEND: s3
       S3_ENDPOINT_URL: http://minio:9000
-      S3_BUCKET: einvoice-documents
-      S3_ACCESS_KEY_ID: einvoice
-      S3_SECRET_ACCESS_KEY: einvoice-secret
+      S3_BUCKET: ${S3_BUCKET:-einvoice-documents}
+      S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-einvoice}
+      S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
       S3_REGION: us-east-1
     volumes:
       - models:/home/einvoice/.paddlex
+
+  # The only service published to the host. TLS, security headers, and the
+  # one place to look when something cannot be reached.
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      - api
+    environment:
+      # A real hostname gets a Let's Encrypt certificate automatically; the
+      # default "localhost" gets a locally-trusted one.
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "--no-check-certificate", "https://127.0.0.1/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
 volumes:
   db-data:
   redis-data:
   minio-data:
   models:
+  caddy-data:
+  caddy-config:

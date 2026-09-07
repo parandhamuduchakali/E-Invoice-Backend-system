@@ -66,7 +66,8 @@ def attach(response: Response, tokens: TokenResponse) -> TokenResponse:
 
     if settings.refresh_token_in_body:
         return tokens
-    return tokens.model_copy(update={"refresh_token": None})
+    # Blanking a field, not setting a credential.
+    return tokens.model_copy(update={"refresh_token": None})  # nosec B105
 
 
 def clear(response: Response) -> None:

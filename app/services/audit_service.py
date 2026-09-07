@@ -22,14 +22,18 @@ their own workspace, an admin may ask for the whole platform.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import json
 import logging
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -162,6 +166,9 @@ def _row(
         workspace_id = actor.organization_id or actor.id
 
     return AuditEvent(
+        # Set here rather than by the database default so the timestamp is part
+        # of the row's hash; a value chosen after the hash would not be covered.
+        occurred_at=datetime.now(UTC),
         workspace_id=workspace_id,
         actor_id=actor.id if actor else None,
         actor_email=actor.email if actor else actor_email,
@@ -204,7 +211,8 @@ async def record(
         actor_email: Address to record when there is no ``actor`` — a failed
             login names an account that may not even exist.
     """
-    db.add(
+    await _append(
+        db,
         _row(
             action=action,
             entity_type=entity_type,
@@ -214,9 +222,8 @@ async def record(
             entity_id=entity_id,
             changes=changes,
             actor_email=actor_email,
-        )
+        ),
     )
-    await db.flush()
 
 
 async def record_detached(
@@ -240,7 +247,8 @@ async def record_detached(
     """
     try:
         async with session_factory() as session:
-            session.add(
+            await _append(
+                session,
                 _row(
                     action=action,
                     entity_type=entity_type,
@@ -250,11 +258,135 @@ async def record_detached(
                     entity_id=entity_id,
                     changes=changes,
                     actor_email=actor_email,
-                )
+                ),
             )
             await session.commit()
     except Exception:  # noqa: BLE001 — auditing must never mask the real error
         logger.exception("Failed to write audit event '%s'.", action)
+
+
+# -- The hash chain ---------------------------------------------------------
+#
+# Every row's hash covers its own content and the previous row's hash. Alter
+# any row and its hash no longer matches; delete any row and the next row's
+# prev_hash points at nothing. prev_hash is UNIQUE, which is what keeps the
+# chain linear under concurrency: two writers that both read the same
+# predecessor cannot both commit, so the loser re-reads and retries.
+#
+# This is tamper *evidence*, not tamper *proofing*: someone with write access
+# to the table and knowledge of this code could rewrite the whole chain. What
+# it rules out is the quiet edit — and on PostgreSQL a trigger refuses UPDATE
+# and DELETE outright (see the e5f2a7c93b18 migration).
+
+_HASHED_FIELDS = (
+    "occurred_at", "workspace_id", "actor_id", "actor_email", "actor_role", "action",
+    "entity_type", "entity_id", "summary", "changes", "request_id", "ip_address", "user_agent",
+)
+_CHAIN_RETRIES = 5
+
+
+def compute_row_hash(row: AuditEvent) -> str:
+    """SHA-256 over the row's content and its predecessor's hash, canonically."""
+    material: dict[str, Any] = {}
+    for name in _HASHED_FIELDS:
+        value = getattr(row, name)
+        if isinstance(value, datetime):
+            # SQLite hands timestamps back naive; PostgreSQL hands them back
+            # aware. Both mean UTC here, so canonicalise to one spelling or the
+            # hash would differ between writing and re-reading the same row.
+            aware = value if value.tzinfo else value.replace(tzinfo=UTC)
+            value = aware.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        material[name] = value
+    material["prev_hash"] = row.prev_hash
+    canonical = json.dumps(material, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+async def _latest_hash(db: AsyncSession) -> str | None:
+    """The newest hashed row's hash — the link the next row must carry."""
+    return (
+        await db.execute(
+            select(AuditEvent.row_hash)
+            .where(AuditEvent.row_hash.is_not(None))
+            .order_by(AuditEvent.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def _append(db: AsyncSession, row: AuditEvent) -> None:
+    """Links the row to the chain and inserts it, retrying on a lost race.
+
+    The insert runs in a savepoint so a uniqueness collision on ``prev_hash``
+    rolls back only this row, never the business change the caller made in
+    the same transaction.
+    """
+    for attempt in range(1, _CHAIN_RETRIES + 1):
+        row.prev_hash = await _latest_hash(db)
+        row.row_hash = compute_row_hash(row)
+        try:
+            async with db.begin_nested():
+                db.add(row)
+                await db.flush()
+            return
+        except IntegrityError:
+            if attempt == _CHAIN_RETRIES:
+                raise
+            # Someone else appended between our read and our write; the row we
+            # built now points at a stale predecessor. Detach it and relink.
+            db.expunge(row)
+            logger.debug("Audit chain collision on attempt %d; relinking.", attempt)
+
+
+@dataclass(slots=True)
+class ChainReport:
+    """Result of walking the chain.
+
+    Attributes:
+        checked: Rows examined.
+        hashed: Rows that carry a hash (rows written before the chain existed
+            do not, and are reported rather than failed).
+        intact: True when every hashed row verifies and links to its predecessor.
+        broken_at: Id of the first row that failed, or None.
+        reason: What was wrong with it, or None.
+    """
+
+    checked: int
+    hashed: int
+    intact: bool
+    broken_at: int | None = None
+    reason: str | None = None
+
+
+async def verify_chain(db: AsyncSession) -> ChainReport:
+    """Recomputes every row's hash and checks each links to the one before.
+
+    Detects an altered row (its hash no longer matches its content), a deleted
+    row (the next row's ``prev_hash`` names a hash that is not the previous
+    row's), and a reordered or inserted row (same symptom). Rows from before
+    the chain existed have no hash and are skipped, not failed.
+    """
+    checked = hashed = 0
+    expected_prev: str | None = None
+    seen_hashed = False
+    result = await db.stream(select(AuditEvent).order_by(AuditEvent.id))
+    async for row in result.scalars():
+        checked += 1
+        if row.row_hash is None:
+            if seen_hashed:
+                return ChainReport(checked, hashed, False, row.id, "row has no hash but follows hashed rows")
+            continue
+        hashed += 1
+        if seen_hashed and row.prev_hash != expected_prev:
+            return ChainReport(
+                checked, hashed, False, row.id,
+                "prev_hash does not match the previous row — a row was altered, deleted or inserted",
+            )
+        if compute_row_hash(row) != row.row_hash:
+            return ChainReport(checked, hashed, False, row.id, "row content does not match its hash")
+        expected_prev = row.row_hash
+        seen_hashed = True
+    return ChainReport(checked, hashed, True)
 
 
 # -- Reading ----------------------------------------------------------------

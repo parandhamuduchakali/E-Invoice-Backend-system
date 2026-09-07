@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -195,5 +196,52 @@ class IrpStatusResponse(BaseModel):
     live: bool
     base_url: str
     gstin: str
+    #: True when this workspace has its own credentials (see /irp/credentials).
+    workspace_credentials: bool = False
     cancel_window_hours: int
     cancel_reasons: dict[str, str]
+
+
+class IrpCredentialsRequest(BaseModel):
+    """Payload for PUT /api/v1/invoices/irp/credentials.
+
+    A workspace's own portal login, overriding the deployment's ``IRP_*``
+    settings for that workspace. Secrets are encrypted before they are stored.
+
+    Attributes:
+        base_url: Portal root — the NIC sandbox or production, or a GSP proxy.
+        client_id / client_secret: GSP or API credentials.
+        username / password: Portal API user for the taxpayer.
+        gstin: The GSTIN these credentials act for; must be the seller's.
+        public_key_pem: NIC's public key or certificate, PEM text.
+    """
+
+    base_url: str = Field(min_length=8, max_length=255, pattern=r"^https://")
+    client_id: str = Field(min_length=1, max_length=255)
+    client_secret: str = Field(min_length=1, max_length=1024)
+    username: str = Field(min_length=1, max_length=255)
+    password: str = Field(min_length=1, max_length=1024)
+    gstin: str = Field(min_length=15, max_length=15)
+    public_key_pem: str = Field(min_length=64, max_length=20_000)
+
+
+class IrpCredentialsResponse(BaseModel):
+    """What is stored for the workspace, secrets masked.
+
+    Attributes:
+        configured: False when the workspace uses the deployment's settings.
+        decryptable: False when ``SECRET_KEY`` was rotated since these were
+            saved and they have to be entered again.
+        client_secret_masked / password_masked: The last characters only.
+    """
+
+    configured: bool
+    decryptable: bool = True
+    base_url: str | None = None
+    client_id: str | None = None
+    client_secret_masked: str | None = None
+    username: str | None = None
+    password_masked: str | None = None
+    gstin: str | None = None
+    public_key_present: bool = False
+    updated_at: datetime | None = None

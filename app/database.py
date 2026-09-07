@@ -13,7 +13,7 @@ import enum
 import logging
 from typing import Any
 
-from sqlalchemy import Column, Connection, event, inspect, text
+from sqlalchemy import Column, Connection, event, func, inspect, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -109,7 +109,16 @@ async def init_db() -> None:
     try:
         # Import models so their metadata is registered on Base before
         # create_all is called.
-        from app.models import audit, client, document, invoice, password_reset, user  # noqa: F401
+        from app.models import (  # noqa: F401
+            audit,
+            client,
+            document,
+            invoice,
+            irp_credential,
+            password_reset,
+            revoked_token,
+            user,
+        )
 
         async with engine.begin() as conn:
             if engine.dialect.name == "sqlite":
@@ -119,6 +128,7 @@ async def init_db() -> None:
         # Roles were introduced after the first accounts existed: guarantee an
         # admin.  Email normalisation likewise arrived after some accounts were
         # created, so bring those addresses in line too.
+        from app.services.auth_service import prune_revoked_tokens
         from app.services.document_service import reset_orphaned_documents
         from app.services.user_service import ensure_admin_exists, normalise_user_emails
 
@@ -128,6 +138,8 @@ async def init_db() -> None:
             # Background OCR dies with the process; anything left mid-flight
             # would otherwise stay 'pending' for ever.
             await reset_orphaned_documents(session)
+            # Revocation rows outlive their usefulness once the token expires.
+            await prune_revoked_tokens(session)
             await session.commit()
         if promoted:
             logger.warning("Startup: promoted the oldest user to admin (no admin existed).")
@@ -195,7 +207,7 @@ def sqlite_auto_migrate(conn: Connection) -> list[str]:
         if not missing:
             continue
 
-        row_count = conn.execute(text(f'SELECT COUNT(*) FROM "{table.name}"')).scalar_one()
+        row_count = conn.execute(select(func.count()).select_from(table)).scalar_one()
         if row_count == 0:
             conn.execute(text(f'DROP TABLE "{table.name}"'))
             actions.append(f"recreated empty table '{table.name}' ({len(missing)} new columns)")

@@ -6,6 +6,7 @@ Never import raw secrets here — always use :func:`app.config.get_settings`.
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -83,6 +84,9 @@ def create_refresh_token(subject: str, extra_claims: dict[str, Any] | None = Non
         "exp": now + timedelta(seconds=expire_seconds),
         "iat": now,
         "type": "refresh",
+        # Unique per token, so a spent or revoked one can be named. Rotation
+        # (app.services.auth_service.refresh_tokens) records it on use.
+        "jti": uuid.uuid4().hex,
     }
     if extra_claims:
         payload.update(extra_claims)

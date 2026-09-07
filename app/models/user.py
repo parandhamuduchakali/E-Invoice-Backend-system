@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, func
+from sqlalchemy import JSON, Boolean, DateTime, Enum, ForeignKey, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -65,6 +65,12 @@ class User(Base):
         pincode: 6-digit postal code (``Pin``).
         state_code: 2-digit GST state code (``Stcd``).
         phone: Contact number (``Ph``).
+
+    Second factor:
+        totp_secret_enc: Encrypted TOTP seed; provisional until ``mfa_enabled``.
+        mfa_enabled: Whether sign-in requires a TOTP code.
+        mfa_recovery_hashes: Hashes of unused one-time recovery codes.
+        mfa_last_step: Last accepted TOTP step (replay guard).
     """
 
     __tablename__ = "users"
@@ -102,6 +108,18 @@ class User(Base):
     pincode: Mapped[str | None] = mapped_column(String(6), nullable=True)
     state_code: Mapped[str | None] = mapped_column(String(2), nullable=True)
     phone: Mapped[str | None] = mapped_column(String(12), nullable=True)
+
+    # ── Second factor (TOTP) ─────────────────────────────────────────────
+    # The seed is encrypted at rest (app.core.crypto_at_rest): whoever copies
+    # the database must not be able to generate the user's codes. Until
+    # ``mfa_enabled`` is set the seed is provisional — enrolment in progress.
+    totp_secret_enc: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # SHA-256 of each unused recovery code; a used one is removed.
+    mfa_recovery_hashes: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    # The last TOTP step accepted, so the same code cannot be replayed within
+    # its thirty-second window.
+    mfa_last_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     invoices: Mapped[list[Invoice]] = relationship(  # type: ignore[name-defined]  # noqa: F821
         "Invoice", back_populates="owner", cascade="all, delete-orphan"

@@ -1,0 +1,38 @@
+# The stack's only public entry point.
+#
+# Caddy terminates TLS and forwards to the API. With SITE_ADDRESS set to a real
+# hostname it obtains and renews a Let's Encrypt certificate on its own; left
+# at the default "localhost" it issues a locally-trusted certificate instead,
+# so the stack is HTTPS end to end even on a laptop.
+#
+# The API container is not published to the host at all (see docker-compose.yml),
+# so nothing reaches it except through here — which is what makes
+# TRUST_PROXY_HEADERS=true on the API safe: Caddy replaces any X-Forwarded-For
+# a client sent with the address it actually saw.
+
+{$SITE_ADDRESS:localhost} {
+	encode zstd gzip
+
+	# Browser-side hardening the API cannot set for the SPA it serves.
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		# The SPA is same-origin with the API; fonts and images are bundled.
+		# Tighten further once a CSP report endpoint exists to tell you what breaks.
+		Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+		-Server
+	}
+
+	# Prometheus scrape target: keep it off the public internet. Remove this
+	# block if you scrape from inside the network instead.
+	@metrics path /metrics
+	respond @metrics 404
+
+	reverse_proxy api:8000 {
+		# Surface the API's own readiness as the proxy's health signal.
+		health_uri /ready
+		health_interval 15s
+	}
+}
