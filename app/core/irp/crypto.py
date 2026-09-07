@@ -58,12 +58,12 @@ def load_public_key(material: bytes) -> Any:
     for loader in (load_pem_public_key, load_der_public_key):
         try:
             return loader(material)
-        except Exception:  # noqa: BLE001 — try the next representation
-            continue
+        except Exception:  # noqa: BLE001  # nosec B112
+            continue  # each loader reads one format; try the next
     for loader in (load_pem_x509_certificate, load_der_x509_certificate):
         try:
             return loader(material).public_key()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # nosec B112
             continue
     raise ValueError("Not a readable public key or certificate (tried PEM/DER, key and certificate).")
 
@@ -77,7 +77,8 @@ def aes_encrypt(key: bytes, plaintext: bytes) -> str:
     """AES-256-ECB with PKCS#7 padding, base64-encoded."""
     padder = sym_padding.PKCS7(algorithms.AES.block_size).padder()
     padded = padder.update(plaintext) + padder.finalize()
-    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()  # noqa: S305 — the portal's choice
+    # ECB is the portal's requirement, not ours (see the module docstring).
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()  # noqa: S305  # nosec B305
     return base64.b64encode(encryptor.update(padded) + encryptor.finalize()).decode("ascii")
 
 
@@ -94,7 +95,7 @@ def aes_decrypt(key: bytes, ciphertext_b64: str) -> bytes:
     except Exception as exc:  # noqa: BLE001
         raise ValueError("Response payload is not valid base64.") from exc
 
-    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()  # noqa: S305
+    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()  # noqa: S305  # nosec B305
     try:
         padded = decryptor.update(raw) + decryptor.finalize()
         unpadder = sym_padding.PKCS7(algorithms.AES.block_size).unpadder()

@@ -713,6 +713,10 @@ async def record_irn(
     invoice.ack_no = payload.ack_no
     invoice.ack_date = payload.ack_date
     invoice.signed_qr_code = payload.signed_qr_code
+    # The document as it stood when the IRN was recorded — presumably what was
+    # filed elsewhere. Frozen for the same reason the automatic path freezes it.
+    invoice.irp_payload = einvoice_service.build_einvoice_payload(invoice, invoice.owner, invoice.client)
+    invoice.irp_backend = invoice.irp_backend or "manual"
     if invoice.status == InvoiceStatus.DRAFT:
         invoice.status = InvoiceStatus.SENT
 

@@ -8,12 +8,12 @@ Authenticate with `POST /api/v1/auth/login`, then send `Authorization: Bearer <a
 
 ## Contents
 
-- [Audit](#audit) — 3 routes
-- [Authentication](#authentication) — 7 routes
+- [Audit](#audit) — 4 routes
+- [Authentication](#authentication) — 11 routes
 - [Clients](#clients) — 5 routes
 - [Documents](#documents) — 6 routes
 - [GST](#gst) — 2 routes
-- [Invoices](#invoices) — 12 routes
+- [Invoices](#invoices) — 16 routes
 - [OCR](#ocr) — 2 routes
 - [Users](#users) — 7 routes
 - [Health](#health) — 2 routes
@@ -92,6 +92,22 @@ Raises:
 | `200` | Successful Response |
 | `422` | `HTTPValidationError` |
 
+### `GET /api/v1/audit/integrity`
+
+**Verify the audit trail's hash chain**
+
+Recompute every row's hash and check each links to the one before.
+
+Admin only: the chain spans every workspace, so the answer does too. The
+same check runs from the command line as ``python -m app.audit_verify``.
+
+Raises:
+    403 Forbidden: Not an admin.
+
+| Status | Body |
+|---|---|
+| `200` | `AuditIntegrityResponse` |
+
 ---
 
 ## Authentication
@@ -130,6 +146,10 @@ is enabled (see :mod:`app.core.auth_cookies`).
 Attempts are rate limited per client IP and email (``LOGIN_RATE_LIMIT_*``);
 a successful login resets the counter.  Both outcomes are audited.
 
+For an account with a second factor the response is an
+:class:`MfaChallengeResponse` instead: no session is issued until the code
+is presented at ``POST /auth/mfa/verify``.
+
 Raises:
     401 Unauthorised: When credentials are invalid or account is inactive.
     429 Too Many Requests: When the limiter trips (see ``Retry-After``).
@@ -138,7 +158,7 @@ Raises:
 
 | Status | Body |
 |---|---|
-| `200` | `TokenResponse` |
+| `200` | `TokenResponse` or `MfaChallengeResponse` |
 | `422` | `HTTPValidationError` |
 
 ### `POST /api/v1/auth/logout`
@@ -149,9 +169,10 @@ Clear the refresh cookie so the session cannot be renewed.
 
 Deliberately unauthenticated and always ``204``: a client whose access
 token has already expired must still be able to drop its cookie, and a
-caller with no session has nothing to report.  The access token is
-stateless and simply falls out of the SPA's memory; to revoke every
-outstanding token at once, change the password, which bumps
+caller with no session has nothing to report.  The refresh token is
+revoked server-side so a copy taken earlier is useless from now on; the
+access token is stateless and simply falls out of the SPA's memory. To
+revoke every outstanding token at once, change the password, which bumps
 ``token_version``.
 
 | Status | Body |
@@ -167,6 +188,79 @@ Return the profile of the authenticated caller.
 | Status | Body |
 |---|---|
 | `200` | `UserResponse` |
+
+### `POST /api/v1/auth/mfa/disable`
+
+**Turn the second factor off**
+
+Disable the second factor. Needs a current TOTP code or a recovery code,
+so a stolen session alone cannot remove the protection.
+
+Raises:
+    401 Unauthorised: The code did not verify.
+    422 Unprocessable Entity: The second factor is not enabled.
+
+**Request body** (`application/json`): `MfaCodeRequest`
+
+| Status | Body |
+|---|---|
+| `204` | Successful Response |
+| `422` | `HTTPValidationError` |
+
+### `POST /api/v1/auth/mfa/enable`
+
+**Turn the second factor on**
+
+Confirm the authenticator produces valid codes, then require it at sign-in.
+
+Returns the recovery codes **once**; they are stored only as hashes.
+
+Raises:
+    401 Unauthorised: The code did not verify.
+    422 Unprocessable Entity: No enrolment in progress, or already enabled.
+
+**Request body** (`application/json`): `MfaCodeRequest`
+
+| Status | Body |
+|---|---|
+| `200` | `MfaEnabledResponse` |
+| `422` | `HTTPValidationError` |
+
+### `POST /api/v1/auth/mfa/setup`
+
+**Begin enrolling an authenticator app**
+
+Generate a seed and return it for the user's authenticator app.
+
+Nothing changes about sign-in until ``/mfa/enable`` confirms a code from
+the app, so an abandoned enrolment cannot lock anyone out.
+
+Raises:
+    422 Unprocessable Entity: The second factor is already enabled.
+
+| Status | Body |
+|---|---|
+| `200` | `MfaSetupResponse` |
+
+### `POST /api/v1/auth/mfa/verify`
+
+**Complete sign-in with a second factor**
+
+Trade the challenge from ``/login`` plus a TOTP or recovery code for a session.
+
+Rate limited like login, keyed on the caller's address: the challenge token
+is short-lived, but six digits must not be guessable inside its lifetime.
+
+Raises:
+    401 Unauthorised: Wrong or replayed code, or an expired challenge.
+    429 Too Many Requests: Too many attempts from one address.
+
+**Request body** (`application/json`): `MfaVerifyRequest`
+
+| Status | Body |
+|---|---|
+| `200` | `TokenResponse` |
+| `422` | `HTTPValidationError` |
 
 ### `POST /api/v1/auth/refresh`
 
@@ -550,19 +644,83 @@ Raises:
 | `201` | `InvoiceResponse` |
 | `422` | `HTTPValidationError` |
 
+### `DELETE /api/v1/invoices/irp/credentials`
+
+**Remove this workspace's own IRP credentials**
+
+Fall back to the deployment's ``IRP_*`` settings.
+
+Raises:
+    404 Not Found: Nothing was configured for this workspace.
+
+| Parameter | In | Required | Type | Description |
+|---|---|:-:|---|---|
+| `X-Workspace-Id` | header | no | `integer` or `null` |  |
+
+| Status | Body |
+|---|---|
+| `204` | Successful Response |
+| `422` | `HTTPValidationError` |
+
+### `GET /api/v1/invoices/irp/credentials`
+
+**This workspace's own IRP credentials (secrets masked)**
+
+What is stored for this workspace; ``configured: false`` means it files
+through the deployment's ``IRP_*`` settings.
+
+| Parameter | In | Required | Type | Description |
+|---|---|:-:|---|---|
+| `X-Workspace-Id` | header | no | `integer` or `null` |  |
+
+| Status | Body |
+|---|---|
+| `200` | `IrpCredentialsResponse` |
+| `422` | `HTTPValidationError` |
+
+### `PUT /api/v1/invoices/irp/credentials`
+
+**Set this workspace's own IRP credentials**
+
+Store a portal login for this workspace, encrypted at rest.
+
+From here on this workspace files under its own GSTIN through these,
+regardless of the deployment's settings. The public key is parsed before
+anything is saved.
+
+Raises:
+    422 Unprocessable Entity: Invalid GSTIN or unreadable public key.
+
+| Parameter | In | Required | Type | Description |
+|---|---|:-:|---|---|
+| `X-Workspace-Id` | header | no | `integer` or `null` |  |
+
+**Request body** (`application/json`): `IrpCredentialsRequest`
+
+| Status | Body |
+|---|---|
+| `200` | `IrpCredentialsResponse` |
+| `422` | `HTTPValidationError` |
+
 ### `GET /api/v1/invoices/irp/status`
 
 **Which Invoice Registration Portal this deployment files with**
 
-Report the configured IRP backend so the UI can be honest about it.
+Report the IRP backend this workspace files through, so the UI can be honest.
 
 ``live: false`` means submissions are simulated in-process and nothing
 reaches the government — the UI is expected to say so rather than show a
-user an IRN that does not exist outside this database.
+user an IRN that does not exist outside this database. A workspace with its
+own credentials is always live, through those.
+
+| Parameter | In | Required | Type | Description |
+|---|---|:-:|---|---|
+| `X-Workspace-Id` | header | no | `integer` or `null` |  |
 
 | Status | Body |
 |---|---|
 | `200` | `IrpStatusResponse` |
+| `422` | `HTTPValidationError` |
 
 ### `GET /api/v1/invoices/stats`
 
@@ -685,6 +843,28 @@ Raises:
 | Status | Body |
 |---|---|
 | `200` | `InvoiceResponse` |
+| `422` | `HTTPValidationError` |
+
+### `GET /api/v1/invoices/{invoice_id}/einvoice/filed`
+
+**The INV-01 exactly as it was filed with the IRP**
+
+The frozen document, unlike ``/einvoice`` which rebuilds from live data.
+
+The invoice's fields are locked after registration, but the client and the
+seller profile it was built from are not; this is what actually left.
+
+Raises:
+    404 Not Found: No such invoice, or it has not been registered.
+
+| Parameter | In | Required | Type | Description |
+|---|---|:-:|---|---|
+| `invoice_id` | path | yes | `integer` |  |
+| `X-Workspace-Id` | header | no | `integer` or `null` |  |
+
+| Status | Body |
+|---|---|
+| `200` | `object` |
 | `422` | `HTTPValidationError` |
 
 ### `GET /api/v1/invoices/{invoice_id}/einvoice/readiness`
@@ -965,7 +1145,7 @@ whose database is gone instead of serving 500s from it.
 
 ## Schemas
 
-55 models. Field types are the ones the API validates against.
+63 models. Field types are the ones the API validates against.
 
 ### `AuditEventResponse`
 
@@ -987,6 +1167,18 @@ One recorded event.
 | `request_id` | `string` or `null` | yes |
 | `ip_address` | `string` or `null` | yes |
 | `user_agent` | `string` or `null` | yes |
+
+### `AuditIntegrityResponse`
+
+Result of verifying the audit trail's hash chain.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `checked` | `integer` | yes |
+| `hashed` | `integer` | yes |
+| `intact` | `boolean` | yes |
+| `broken_at` | `integer` or `null` | no |
+| `reason` | `string` or `null` | no |
 
 ### `Body_extract_text_api_v1_ocr_extract_post`
 
@@ -1412,6 +1604,37 @@ Payload for recording the IRP's response after e-invoice registration.
 | `ack_date` | `string` | yes |
 | `signed_qr_code` | `string` or `null` | no |
 
+### `IrpCredentialsRequest`
+
+Payload for PUT /api/v1/invoices/irp/credentials.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `base_url` | `string` | yes |
+| `client_id` | `string` | yes |
+| `client_secret` | `string` | yes |
+| `username` | `string` | yes |
+| `password` | `string` | yes |
+| `gstin` | `string` | yes |
+| `public_key_pem` | `string` | yes |
+
+### `IrpCredentialsResponse`
+
+What is stored for the workspace, secrets masked.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `configured` | `boolean` | yes |
+| `decryptable` | `boolean` | no |
+| `base_url` | `string` or `null` | no |
+| `client_id` | `string` or `null` | no |
+| `client_secret_masked` | `string` or `null` | no |
+| `username` | `string` or `null` | no |
+| `password_masked` | `string` or `null` | no |
+| `gstin` | `string` or `null` | no |
+| `public_key_present` | `boolean` | no |
+| `updated_at` | `string` or `null` | no |
+
 ### `IrpStatusResponse`
 
 What ``GET /api/v1/invoices/irp/status`` reports about this deployment.
@@ -1422,6 +1645,7 @@ What ``GET /api/v1/invoices/irp/status`` reports about this deployment.
 | `live` | `boolean` | yes |
 | `base_url` | `string` | yes |
 | `gstin` | `string` | yes |
+| `workspace_credentials` | `boolean` | no |
 | `cancel_window_hours` | `integer` | yes |
 | `cancel_reasons` | `object` | yes |
 
@@ -1472,6 +1696,50 @@ Serialised line item returned to API consumers.
 | `cgst_amount` | `number` | yes |
 | `sgst_amount` | `number` | yes |
 | `total_amount` | `number` | yes |
+
+### `MfaChallengeResponse`
+
+What ``POST /auth/login`` returns for an account with a second factor.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `mfa_required` | `boolean` | no |
+| `mfa_token` | `string` | yes |
+| `expires_in` | `integer` | yes |
+
+### `MfaCodeRequest`
+
+A single code, for enabling or disabling the second factor.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `code` | `string` | yes |
+
+### `MfaEnabledResponse`
+
+Returned once, when the second factor is turned on.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `recovery_codes` | list of `string` | yes |
+
+### `MfaSetupResponse`
+
+Enrolment material for an authenticator app.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `secret` | `string` | yes |
+| `otpauth_url` | `string` | yes |
+
+### `MfaVerifyRequest`
+
+Payload for POST /api/v1/auth/mfa/verify.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `mfa_token` | `string` | yes |
+| `code` | `string` | yes |
 
 ### `OcrDocumentResponse`
 
@@ -1710,6 +1978,7 @@ Public representation of a user account including role and GST seller profile.
 | `organization_id` | `integer` or `null` | no |
 | `client_id` | `integer` or `null` | no |
 | `created_at` | `string` | yes |
+| `mfa_enabled` | `boolean` | no |
 | `legal_name` | `string` or `null` | no |
 | `trade_name` | `string` or `null` | no |
 | `gstin` | `string` or `null` | no |
@@ -1751,3 +2020,5 @@ Payload for PATCH /api/v1/users/me.
 | `loc` | list of `string` or `integer` | yes |
 | `msg` | `string` | yes |
 | `type` | `string` | yes |
+| `input` | `object` | no |
+| `ctx` | `object` | no |

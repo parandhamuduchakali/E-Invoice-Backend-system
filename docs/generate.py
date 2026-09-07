@@ -11,6 +11,8 @@ Two documents, both derived from the code rather than written beside it:
 * ``docs/api-reference.md`` — every HTTP route, from the OpenAPI schema FastAPI
   builds. That means the paths, methods, parameters, request and response
   models are exactly what the server serves, not a second description of it.
+* ``docs/openapi.json`` — that schema itself, for machines: the frontend
+  generates its TypeScript types from it, and CI checks it is current.
 
 The prose documents in ``docs/`` are written by hand; these two are not, and
 say so at the top. Run this after changing a signature or a route.
@@ -380,8 +382,17 @@ def main() -> None:
     code_reference.write_text(build_code_reference(), encoding="utf-8")
     print(f"wrote {code_reference.relative_to(ROOT)}")
 
+    openapi = load_openapi()
+
+    # The machine-readable contract. The frontend generates its request/response
+    # types from this file, and CI fails if it is not what the code produces —
+    # so a route or schema change that was not regenerated cannot ship unnoticed.
+    contract = DOCS / "openapi.json"
+    contract.write_text(json.dumps(openapi, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"wrote {contract.relative_to(ROOT)}")
+
     api_reference = DOCS / "api-reference.md"
-    api_reference.write_text(build_api_reference(load_openapi()), encoding="utf-8")
+    api_reference.write_text(build_api_reference(openapi), encoding="utf-8")
     print(f"wrote {api_reference.relative_to(ROOT)}")
 
 

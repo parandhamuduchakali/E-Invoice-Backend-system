@@ -115,6 +115,9 @@ async def submit(
     registration = await client.register(payload, seller_gstin=seller_gstin)
 
     _apply(invoice, registration, client.name)
+    # Frozen now: the invoice's own fields are locked from here on, but the
+    # client or seller profile it was built from can still change later.
+    invoice.irp_payload = payload
     try:
         await db.flush()
     except IntegrityError:

@@ -147,6 +147,7 @@ class Invoice(Base):
         irn_cancelled_at: When the IRN was cancelled, if it was.
         irn_cancel_reason: Cancellation reason code (1-4).
         irn_cancel_remarks: Free-text cancellation remark sent to the portal.
+        irp_payload: The INV-01 document as filed, frozen at registration.
         notes: Free-form notes visible to the client.
         terms: Payment terms and conditions.
         created_at: UTC timestamp of record creation.
@@ -225,6 +226,10 @@ class Invoice(Base):
     irn_cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     irn_cancel_reason: Mapped[str | None] = mapped_column(String(1), nullable=True)
     irn_cancel_remarks: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # The INV-01 exactly as it was sent to (or recorded against) the portal.
+    # The invoice's fields are locked after registration, but a client or
+    # seller profile can still be edited later; this is what was actually filed.
+    irp_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     terms: Mapped[str | None] = mapped_column(Text, nullable=True)

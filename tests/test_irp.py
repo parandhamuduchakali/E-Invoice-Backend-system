@@ -362,6 +362,7 @@ async def test_irp_status_reports_the_backend(client: AsyncClient, auth_headers:
         "live": False,
         "base_url": "",
         "gstin": "",
+        "workspace_credentials": False,
         "cancel_window_hours": 24,
         "cancel_reasons": {"1": "Duplicate", "2": "Data entry mistake", "3": "Order cancelled", "4": "Others"},
     }

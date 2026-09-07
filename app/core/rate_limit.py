@@ -73,17 +73,32 @@ class SlidingWindowLimiter:
 _login_limiter: SlidingWindowLimiter | None = None
 
 
-def login_limiter() -> SlidingWindowLimiter:
-    """Process-wide limiter for ``POST /auth/login``, built from settings on first use."""
-    global _login_limiter
-    if _login_limiter is None:
-        from app.config import get_settings
+def _limits(kind: str) -> tuple[int, int]:
+    """``(attempts, window_seconds)`` for a limiter kind, from settings."""
+    from app.config import get_settings
 
-        settings = get_settings()
-        _login_limiter = SlidingWindowLimiter(
-            settings.login_rate_limit_attempts, settings.login_rate_limit_window_seconds
-        )
-    return _login_limiter
+    settings = get_settings()
+    if kind == "upload":
+        return settings.upload_rate_limit_attempts, settings.upload_rate_limit_window_seconds
+    return settings.login_rate_limit_attempts, settings.login_rate_limit_window_seconds
+
+
+_process_limiters: dict[str, SlidingWindowLimiter] = {}
+
+
+def login_limiter(kind: str = "login") -> SlidingWindowLimiter:
+    """Process-wide limiter of the given kind, built from settings on first use.
+
+    Kinds are sized independently: ten login attempts in fifteen minutes is a
+    brute-force guard, thirty OCR uploads in ten minutes is a cost guard, and
+    neither number is right for the other.
+    """
+    global _login_limiter
+    if kind not in _process_limiters:
+        _process_limiters[kind] = SlidingWindowLimiter(*_limits(kind))
+    if kind == "login":
+        _login_limiter = _process_limiters[kind]
+    return _process_limiters[kind]
 
 
 # ── Shared limiter (Redis) ─────────────────────────────────────────────────
@@ -170,51 +185,86 @@ class RedisSlidingWindowLimiter:
 _redis_limiter: RedisSlidingWindowLimiter | None = None
 
 
-async def _limiter() -> Any:
-    """The configured limiter: Redis when available, in-process otherwise."""
+_redis_limiters: dict[str, Any] = {}
+
+
+async def _limiter(kind: str = "login") -> Any:
+    """The configured limiter of a kind: Redis when available, in-process otherwise."""
     global _redis_limiter
     settings = get_settings()
     if not settings.uses_redis:
-        return login_limiter()
+        return login_limiter(kind)
 
-    if _redis_limiter is None:
+    if kind not in _redis_limiters:
         try:
             from redis.asyncio import Redis
         except ImportError:
-            # Never fail a login because the shared limiter is unavailable —
+            # Never fail a request because the shared limiter is unavailable —
             # fall back to counting in-process and say so.
             logger.error("REDIS_URL is set but redis is not installed; limiting per process.")
-            return login_limiter()
+            return login_limiter(kind)
 
-        _redis_limiter = RedisSlidingWindowLimiter(
-            Redis.from_url(settings.redis_url, decode_responses=True),
-            settings.login_rate_limit_attempts,
-            settings.login_rate_limit_window_seconds,
+        attempts, window = _limits(kind)
+        _redis_limiters[kind] = RedisSlidingWindowLimiter(
+            Redis.from_url(settings.redis_url, decode_responses=True), attempts, window
         )
-    return _redis_limiter
+    if kind == "login":
+        _redis_limiter = _redis_limiters[kind]
+    return _redis_limiters[kind]
 
 
-async def check(key: str) -> None:
+def _redis_errors() -> tuple[type[BaseException], ...]:
+    """The exceptions a Redis outage surfaces as, without importing redis eagerly."""
+    try:
+        from redis.exceptions import RedisError
+    except ImportError:  # pragma: no cover - redis is optional
+        return (OSError,)
+    return (RedisError, OSError)
+
+
+async def _call(kind: str, method: str, key: str) -> None:
+    """Runs ``check``/``reset`` on the configured limiter, degrading if Redis is down.
+
+    A shared limiter exists to count across replicas; it does not exist to
+    take every login and upload down with it when Redis is unreachable. On a
+    Redis error the attempt is counted in-process instead — weaker, since each
+    worker then counts alone, but the request is still throttled and still
+    served. The error is logged at ERROR so the outage is not silent.
+    """
+    scoped = f"{kind}|{key}" if kind != "login" else key
+    limiter = await _limiter(kind)
+    try:
+        result = getattr(limiter, method)(scoped)
+        if inspect.isawaitable(result):
+            await result
+    except _redis_errors() as exc:
+        logger.error("Shared rate limiter unreachable (%s); counting in-process for this request.", exc)
+        getattr(login_limiter(kind), method)(scoped)
+
+
+async def check(key: str, *, kind: str = "login") -> None:
     """Records an attempt against ``key``, raising when it is over the limit.
+
+    Args:
+        key: What is being counted — ``ip|email`` for logins, ``user:<id>``
+            for uploads. Kinds keep separate counters, so the same string
+            under two kinds never collides.
+        kind: ``login`` or ``upload``; sized independently in settings.
 
     Raises:
         RateLimitedError: With ``retry_after`` seconds.
     """
-    limiter = await _limiter()
-    result = limiter.check(key)
-    if inspect.isawaitable(result):
-        await result
+    await _call(kind, "check", key)
 
 
-async def reset(key: str) -> None:
+async def reset(key: str, *, kind: str = "login") -> None:
     """Clears a key's attempts (after a successful login)."""
-    limiter = await _limiter()
-    result = limiter.reset(key)
-    if inspect.isawaitable(result):
-        await result
+    await _call(kind, "reset", key)
 
 
 async def reset_redis_limiter() -> None:
-    """Drops the cached Redis limiter (tests, and after a settings change)."""
+    """Drops the cached Redis limiters (tests, and after a settings change)."""
     global _redis_limiter
     _redis_limiter = None
+    _redis_limiters.clear()
+    _process_limiters.clear()

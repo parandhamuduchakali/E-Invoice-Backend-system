@@ -13,7 +13,11 @@ GET    /api/v1/invoices/{id}/einvoice             Build the IRP JSON payload  (e
 POST   /api/v1/invoices/{id}/einvoice/submit      File it with the IRP          (irn:record)
 POST   /api/v1/invoices/{id}/einvoice/cancel      Cancel the IRN at the IRP     (irn:record)
 POST   /api/v1/invoices/{id}/irn                  Record an IRP response by hand (irn:record)
+GET    /api/v1/invoices/{id}/einvoice/filed       The INV-01 exactly as filed   (einvoice:generate)
 GET    /api/v1/invoices/irp/status                Which IRP backend is in use   (einvoice:generate)
+GET    /api/v1/invoices/irp/credentials           This workspace's own IRP login (seller_profile:write)
+PUT    /api/v1/invoices/irp/credentials           Set it                        (seller_profile:write)
+DELETE /api/v1/invoices/irp/credentials           Remove it                     (seller_profile:write)
 
 ``client`` users are pinned to their own client: every read is filtered to it.
 """
@@ -31,13 +35,15 @@ from app.config import get_settings
 from app.core import irp
 from app.core.permissions import Permission, require, resolve_workspace_id, scoped_client_id
 from app.database import get_db
-from app.exceptions import PermissionDeniedError
+from app.exceptions import NotFoundError, PermissionDeniedError
 from app.models.audit import AuditAction
 from app.models.user import User
 from app.schemas.gst import (
     EInvoiceReadinessResponse,
     IrnCancelRequest,
     IrnRecordRequest,
+    IrpCredentialsRequest,
+    IrpCredentialsResponse,
     IrpStatusResponse,
 )
 from app.schemas.invoice import (
@@ -48,7 +54,7 @@ from app.schemas.invoice import (
     IrpSubmissionResponse,
     PaginatedInvoicesResponse,
 )
-from app.services import audit_service, invoice_service, irp_service
+from app.services import audit_service, invoice_service, irp_credential_service, irp_service
 
 logger = logging.getLogger(__name__)
 
@@ -323,14 +329,28 @@ async def record_irn(
 )
 async def irp_status(
     _: User = Depends(require(Permission.EINVOICE_GENERATE)),
+    ws: int = Depends(resolve_workspace_id),
+    db: AsyncSession = Depends(get_db),
 ) -> IrpStatusResponse:
-    """Report the configured IRP backend so the UI can be honest about it.
+    """Report the IRP backend this workspace files through, so the UI can be honest.
 
     ``live: false`` means submissions are simulated in-process and nothing
     reaches the government — the UI is expected to say so rather than show a
-    user an IRN that does not exist outside this database.
+    user an IRN that does not exist outside this database. A workspace with its
+    own credentials is always live, through those.
     """
     settings = get_settings()
+    own = await irp_credential_service.get(db, ws)
+    if own is not None:
+        return IrpStatusResponse(
+            backend="nic",
+            live=True,
+            base_url=own.base_url,
+            gstin=own.gstin,
+            workspace_credentials=True,
+            cancel_window_hours=irp.CANCEL_WINDOW_HOURS,
+            cancel_reasons=irp.CANCEL_REASONS,
+        )
     return IrpStatusResponse(
         backend=settings.irp_backend,
         live=settings.irp_is_live,
@@ -339,6 +359,111 @@ async def irp_status(
         cancel_window_hours=irp.CANCEL_WINDOW_HOURS,
         cancel_reasons=irp.CANCEL_REASONS,
     )
+
+
+@router.get(
+    "/irp/credentials",
+    response_model=IrpCredentialsResponse,
+    summary="This workspace's own IRP credentials (secrets masked)",
+)
+async def irp_credentials(
+    _: User = Depends(require(Permission.SELLER_PROFILE_WRITE)),
+    ws: int = Depends(resolve_workspace_id),
+    db: AsyncSession = Depends(get_db),
+) -> IrpCredentialsResponse:
+    """What is stored for this workspace; ``configured: false`` means it files
+    through the deployment's ``IRP_*`` settings."""
+    return irp_credential_service.to_response(await irp_credential_service.get(db, ws))
+
+
+@router.put(
+    "/irp/credentials",
+    response_model=IrpCredentialsResponse,
+    summary="Set this workspace's own IRP credentials",
+)
+async def set_irp_credentials(
+    payload: IrpCredentialsRequest,
+    current_user: User = Depends(require(Permission.SELLER_PROFILE_WRITE)),
+    ws: int = Depends(resolve_workspace_id),
+    db: AsyncSession = Depends(get_db),
+) -> IrpCredentialsResponse:
+    """Store a portal login for this workspace, encrypted at rest.
+
+    From here on this workspace files under its own GSTIN through these,
+    regardless of the deployment's settings. The public key is parsed before
+    anything is saved.
+
+    Raises:
+        422 Unprocessable Entity: Invalid GSTIN or unreadable public key.
+    """
+    row = await irp_credential_service.upsert(db, ws, payload, actor_id=current_user.id)
+    await audit_service.record(
+        db,
+        action=AuditAction.IRP_CREDENTIALS_UPDATED,
+        entity_type="irp",
+        entity_id=ws,
+        summary=f"Set the workspace's own IRP credentials for GSTIN {row.gstin} at {row.base_url}.",
+        actor=current_user,
+        workspace_id=ws,
+        # The secrets themselves never reach the trail; context() strips them.
+        changes=audit_service.context(base_url=row.base_url, client_id=row.client_id, username=row.username, gstin=row.gstin),
+    )
+    return irp_credential_service.to_response(row)
+
+
+@router.delete(
+    "/irp/credentials",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+    response_class=Response,
+    summary="Remove this workspace's own IRP credentials",
+)
+async def delete_irp_credentials(
+    current_user: User = Depends(require(Permission.SELLER_PROFILE_WRITE)),
+    ws: int = Depends(resolve_workspace_id),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Fall back to the deployment's ``IRP_*`` settings.
+
+    Raises:
+        404 Not Found: Nothing was configured for this workspace.
+    """
+    await irp_credential_service.remove(db, ws)
+    await audit_service.record(
+        db,
+        action=AuditAction.IRP_CREDENTIALS_REMOVED,
+        entity_type="irp",
+        entity_id=ws,
+        summary="Removed the workspace's own IRP credentials; it files through the deployment's settings.",
+        actor=current_user,
+        workspace_id=ws,
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/{invoice_id}/einvoice/filed",
+    response_model=dict[str, Any],
+    summary="The INV-01 exactly as it was filed with the IRP",
+)
+async def filed_einvoice(
+    invoice_id: int,
+    current_user: User = Depends(require(Permission.EINVOICE_GENERATE)),
+    ws: int = Depends(resolve_workspace_id),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """The frozen document, unlike ``/einvoice`` which rebuilds from live data.
+
+    The invoice's fields are locked after registration, but the client and the
+    seller profile it was built from are not; this is what actually left.
+
+    Raises:
+        404 Not Found: No such invoice, or it has not been registered.
+    """
+    invoice = await invoice_service.get_owned_invoice(db, invoice_id, ws)
+    if not invoice.irp_payload:
+        raise NotFoundError("Filed e-invoice for invoice", invoice_id)
+    return invoice.irp_payload
 
 
 @router.post(
@@ -374,8 +499,9 @@ async def submit_einvoice(
         503 Service Unavailable: The portal could not be reached, or this
             deployment has no IRP credentials.
     """
-    client = irp.get_irp_client()
+    client, own_credentials = await irp.get_irp_client_for_workspace(db, ws)
     settings = get_settings()
+    live = own_credentials or settings.irp_is_live
 
     try:
         invoice, duplicate = await irp_service.submit(db, invoice_id, ws, client)
@@ -411,14 +537,12 @@ async def submit_einvoice(
             ack_no=invoice.ack_no,
             ack_date=invoice.ack_date,
             irp_backend=client.name,
-            live=settings.irp_is_live,
+            live=live,
             duplicate=duplicate,
             status=invoice.status.value,
         ),
     )
-    return IrpSubmissionResponse(
-        invoice=invoice, duplicate=duplicate, backend=client.name, live=settings.irp_is_live
-    )
+    return IrpSubmissionResponse(invoice=invoice, duplicate=duplicate, backend=client.name, live=live)
 
 
 @router.post(
@@ -446,7 +570,7 @@ async def cancel_einvoice(
             or the portal refused the cancellation.
         503 Service Unavailable: The portal could not be reached.
     """
-    client = irp.get_irp_client()
+    client, _own = await irp.get_irp_client_for_workspace(db, ws)
     try:
         invoice = await irp_service.cancel(
             db, invoice_id, ws, client, reason_code=payload.reason_code, remarks=payload.remarks

@@ -105,11 +105,25 @@ def route_template(scope: Any) -> str:
 
     Labelling by raw path would create a new time series per invoice id, which
     is how a metrics backend gets taken down by its own client.
+
+    Since Starlette 1.0 an included router stays nested, so the matched route's
+    own ``path`` is relative to its router (``/invoices/{invoice_id}``) and no
+    scope key carries the full template. It is rebuilt here: the leaf template
+    with its parameters substituted is the tail of the concrete request path,
+    and whatever precedes that tail is the router prefix.
     """
     route = scope.get("route")
-    path = getattr(route, "path", None)
-    if path:
-        return str(path)
-    # Unmatched paths (404s, probes) collapse into one series rather than one
-    # per URL somebody happened to request.
-    return "unmatched"
+    template = getattr(route, "path_format", None) or getattr(route, "path", None)
+    if not template:
+        # Unmatched paths (404s, probes) collapse into one series rather than
+        # one per URL somebody happened to request.
+        return "unmatched"
+    template = str(template)
+
+    concrete_tail = template
+    for name, value in (scope.get("path_params") or {}).items():
+        concrete_tail = concrete_tail.replace("{" + name + "}", str(value))
+    request_path = str(scope.get("path") or "")
+    if request_path.endswith(concrete_tail):
+        return request_path[: len(request_path) - len(concrete_tail)] + template
+    return template

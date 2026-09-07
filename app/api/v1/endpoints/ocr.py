@@ -18,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.v1.endpoints.documents import ocr_response
 from app.config import get_settings
+from app.core import rate_limit
 from app.core.ocr_engine import OcrBackend, backend_available, get_ocr_engine
 from app.core.permissions import Permission, require, resolve_workspace_id
 from app.database import get_db
@@ -72,6 +73,7 @@ async def extract_text(
         413 Payload Too Large: When the file exceeds ``OCR_MAX_FILE_MB``.
         503 Service Unavailable: When the OCR backend is not available.
     """
+    await rate_limit.check(f"user:{current_user.id}", kind="upload")
     settings = get_settings()
     data = await file.read()
     if not data:

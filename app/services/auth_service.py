@@ -7,8 +7,9 @@ All database access is performed through the injected AsyncSession.
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,8 +27,10 @@ from app.exceptions import (
     InvalidTokenError,
     PermissionDeniedError,
 )
+from app.models.revoked_token import RevokedRefreshToken
 from app.models.user import User, UserRole
-from app.schemas.user import TokenResponse, UserRegisterRequest, UserResponse
+from app.schemas.user import MfaChallengeResponse, TokenResponse, UserRegisterRequest, UserResponse
+from app.services import mfa_service
 
 logger = logging.getLogger(__name__)
 
@@ -87,8 +90,8 @@ async def login_user(
     db: AsyncSession,
     email: str,
     password: str,
-) -> TokenResponse:
-    """Authenticates a user and issues a JWT access token.
+) -> TokenResponse | MfaChallengeResponse:
+    """Authenticates a user and issues a session — or a second-factor challenge.
 
     Args:
         db: Active database session.
@@ -96,7 +99,11 @@ async def login_user(
         password: The plaintext password to verify.
 
     Returns:
-        A :class:`~app.schemas.user.TokenResponse` containing the access token.
+        A :class:`~app.schemas.user.TokenResponse` when the account has no
+        second factor; otherwise a :class:`~app.schemas.user.MfaChallengeResponse`
+        whose token the client trades, together with a TOTP code, at
+        ``POST /auth/mfa/verify``. The password step alone never yields a session
+        for an MFA-enabled account.
 
     Raises:
         AuthenticationError: When the credentials are invalid or the account
@@ -126,8 +133,36 @@ async def login_user(
         logger.warning("Disabled account login attempt for email '%s'.", email)
         raise AuthenticationError("This account has been deactivated.")
 
+    if user.mfa_enabled:
+        token, expires_in = mfa_service.issue_challenge(user)
+        logger.info("User id=%d passed the password step; second factor required.", user.id)
+        return MfaChallengeResponse(mfa_token=token, expires_in=expires_in)
+
     logger.info("User id=%d logged in successfully.", user.id)
     return issue_tokens(user)
+
+
+async def complete_mfa_login(db: AsyncSession, mfa_token: str, code: str) -> tuple[TokenResponse, User, str]:
+    """Second step of sign-in for an MFA-enabled account.
+
+    Returns:
+        ``(tokens, user, kind)`` where ``kind`` is ``totp`` or ``recovery``.
+
+    Raises:
+        InvalidTokenError: The challenge token is missing, wrong, or expired.
+        AuthenticationError: Wrong code, replayed code, or account deactivated.
+    """
+    email = mfa_service.email_from_challenge(mfa_token)
+    user = await load_user(db, email)
+    if user is None or not user.is_active:
+        raise AuthenticationError("Account not found or deactivated.")
+    if not user.mfa_enabled:
+        # Enrolment was undone between the two steps; the password alone is
+        # no longer enough to have proven anything current. Start over.
+        raise AuthenticationError("Two-factor authentication is not enabled for this account. Sign in again.")
+    kind = await mfa_service.complete_challenge(db, user, code)
+    logger.info("User id=%d completed the second factor (%s).", user.id, kind)
+    return issue_tokens(user), user, kind
 
 
 async def load_user(db: AsyncSession, email: str) -> User | None:
@@ -170,5 +205,71 @@ async def refresh_tokens(db: AsyncSession, refresh_token: str) -> TokenResponse:
         raise AuthenticationError("Account not found or deactivated.")
     if payload.get("ver", 0) != (user.token_version or 0):
         raise InvalidTokenError("Session was revoked by a password reset. Please sign in again.")
+
+    # Rotation: a refresh token is exchanged exactly once. Spending it records
+    # its id; presenting it again — from this device or a thief's — is refused.
+    jti = payload.get("jti")
+    if not jti:
+        raise InvalidTokenError("Refresh token predates token rotation. Please sign in again.")
+    await _spend_refresh_token(db, jti, user.id, payload.get("exp"), reason="rotated")
+
     logger.info("User id=%d refreshed their session.", user.id)
     return issue_tokens(user)
+
+
+async def _spend_refresh_token(
+    db: AsyncSession, jti: str, user_id: int, exp: int | float | None, *, reason: str
+) -> None:
+    """Marks a refresh token as used. Refuses one that already was.
+
+    The ``jti`` is the primary key, so two concurrent exchanges of the same
+    token race at the database and exactly one wins; the loser sees the
+    integrity error and is told the token is spent. A savepoint keeps the
+    failed insert from poisoning the caller's transaction.
+
+    Raises:
+        InvalidTokenError: The token was already spent or revoked.
+    """
+    expires_at = datetime.fromtimestamp(float(exp), tz=UTC) if exp else datetime.now(UTC)
+    try:
+        async with db.begin_nested():
+            db.add(RevokedRefreshToken(jti=jti, user_id=user_id, expires_at=expires_at, reason=reason))
+            await db.flush()
+    except IntegrityError:
+        logger.warning("Refresh token %s presented again after being %s (user id=%d).", jti[:8], reason, user_id)
+        raise InvalidTokenError(
+            "This refresh token has already been used or was revoked. Please sign in again."
+        )
+
+
+async def revoke_refresh_token(db: AsyncSession, refresh_token: str) -> User | None:
+    """Revokes a presented refresh token on sign-out.
+
+    Lenient on purpose: an expired or malformed token has nothing to revoke,
+    and sign-out must never fail. Returns the user for the audit trail, or None.
+    """
+    try:
+        payload = decode_refresh_token(refresh_token)
+    except InvalidTokenError:
+        return None
+    user = await load_user(db, str(payload.get("sub") or ""))
+    jti = payload.get("jti")
+    if user is None or not jti:
+        return user
+    try:
+        await _spend_refresh_token(db, jti, user.id, payload.get("exp"), reason="logout")
+    except InvalidTokenError:
+        pass  # already spent: nothing more to do
+    return user
+
+
+async def prune_revoked_tokens(db: AsyncSession) -> int:
+    """Deletes revocation rows for tokens that have expired on their own.
+
+    Run at startup. An expired token is refused by its ``exp`` claim, so the
+    row that names it no longer earns its keep.
+    """
+    result = await db.execute(
+        delete(RevokedRefreshToken).where(RevokedRefreshToken.expires_at < datetime.now(UTC))
+    )
+    return int(result.rowcount or 0)

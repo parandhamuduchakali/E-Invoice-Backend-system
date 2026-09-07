@@ -5,6 +5,7 @@ Routes
 GET /api/v1/audit/            Paginated event list      (audit:read)
 GET /api/v1/audit/actions     Known action values       (audit:read)
 GET /api/v1/audit/export.csv  CSV export of the filter  (audit:read)
+GET /api/v1/audit/integrity   Verify the hash chain     (audit:read, admin)
 
 Scope
 -----
@@ -33,7 +34,7 @@ from app.database import get_db
 from app.exceptions import PermissionDeniedError
 from app.models.audit import AuditAction
 from app.models.user import User, UserRole
-from app.schemas.audit import PaginatedAuditEvents
+from app.schemas.audit import AuditIntegrityResponse, PaginatedAuditEvents
 from app.services import audit_service
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,28 @@ async def actions(_: User = Depends(require(Permission.AUDIT_READ))) -> list[str
     happened yet should still be offered as a filter, and this costs no query.
     """
     return AuditAction.all()
+
+
+@router.get("/integrity", response_model=AuditIntegrityResponse, summary="Verify the audit trail's hash chain")
+async def integrity(
+    current_user: User = Depends(require(Permission.AUDIT_READ)),
+    db: AsyncSession = Depends(get_db),
+) -> AuditIntegrityResponse:
+    """Recompute every row's hash and check each links to the one before.
+
+    Admin only: the chain spans every workspace, so the answer does too. The
+    same check runs from the command line as ``python -m app.audit_verify``.
+
+    Raises:
+        403 Forbidden: Not an admin.
+    """
+    if current_user.role != UserRole.ADMIN:
+        raise PermissionDeniedError("Only admins can verify the audit trail.")
+    report = await audit_service.verify_chain(db)
+    return AuditIntegrityResponse(
+        checked=report.checked, hashed=report.hashed, intact=report.intact,
+        broken_at=report.broken_at, reason=report.reason,
+    )
 
 
 @router.get("/", response_model=PaginatedAuditEvents, summary="List audit events (paginated)")

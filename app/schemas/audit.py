@@ -68,3 +68,21 @@ class PaginatedAuditEvents(BaseModel):
     page: int
     size: int
     pages: int
+
+
+class AuditIntegrityResponse(BaseModel):
+    """Result of verifying the audit trail's hash chain.
+
+    Attributes:
+        checked: Rows examined.
+        hashed: Rows carrying a hash (rows written before the chain existed do not).
+        intact: True when every hashed row verifies and links to its predecessor.
+        broken_at: Id of the first failing row, or null.
+        reason: What was wrong with it, or null.
+    """
+
+    checked: int
+    hashed: int
+    intact: bool
+    broken_at: int | None = None
+    reason: str | None = None

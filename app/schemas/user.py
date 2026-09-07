@@ -5,9 +5,19 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import AfterValidator, BaseModel, EmailStr, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    EmailStr,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from app.core import gst
+from app.core.passwords import MAX_LENGTH as PASSWORD_MAX_LENGTH
+from app.core.passwords import validate_password
 from app.models.user import UserRole
 from app.schemas.gst import (
     check_gstin_matches_state,
@@ -39,7 +49,23 @@ SELLER_PROFILE_FIELDS = frozenset({
 """Fields of ``PATCH /users/me`` that require the seller-profile permission."""
 
 
-class UserRegisterRequest(BaseModel):
+class _PasswordPolicy:
+    """Shared validators: the policy in :mod:`app.core.passwords`, with the
+    account's email as context where the model has one."""
+
+    @field_validator("password", "new_password", check_fields=False)
+    @classmethod
+    def _password_policy(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is None:
+            return None
+        try:
+            validate_password(value, email=info.data.get("email"))
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+        return value
+
+
+class UserRegisterRequest(_PasswordPolicy, BaseModel):
     """Payload for POST /api/v1/auth/register.
 
     Self-registration creates a workspace owner (``manager``); the very first
@@ -54,7 +80,7 @@ class UserRegisterRequest(BaseModel):
 
     email: NormalisedEmail
     full_name: str = Field(min_length=1, max_length=255)
-    password: str = Field(min_length=8, max_length=128)
+    password: str = Field(min_length=1, max_length=PASSWORD_MAX_LENGTH)
 
     @field_validator("full_name")
     @classmethod
@@ -130,7 +156,7 @@ class UserUpdateRequest(BaseModel):
         return self
 
 
-class UserCreateRequest(BaseModel):
+class UserCreateRequest(_PasswordPolicy, BaseModel):
     """Payload for POST /api/v1/users/ — a manager/admin adds a member.
 
     Attributes:
@@ -144,7 +170,7 @@ class UserCreateRequest(BaseModel):
 
     email: NormalisedEmail
     full_name: str = Field(min_length=1, max_length=255)
-    password: str = Field(min_length=8, max_length=128)
+    password: str = Field(min_length=1, max_length=PASSWORD_MAX_LENGTH)
     role: UserRole = UserRole.ENGINEER
     client_id: int | None = Field(default=None, gt=0)
 
@@ -157,7 +183,7 @@ class UserCreateRequest(BaseModel):
         return self
 
 
-class UserAdminUpdateRequest(BaseModel):
+class UserAdminUpdateRequest(_PasswordPolicy, BaseModel):
     """Payload for PATCH /api/v1/users/{id} — change a member's role, client, status or password.
 
     Attributes:
@@ -172,10 +198,10 @@ class UserAdminUpdateRequest(BaseModel):
     client_id: int | None = Field(default=None, gt=0)
     is_active: bool | None = None
     full_name: str | None = Field(default=None, min_length=1, max_length=255)
-    password: str | None = Field(default=None, min_length=8, max_length=128)
+    password: str | None = Field(default=None, min_length=1, max_length=PASSWORD_MAX_LENGTH)
 
 
-class PasswordChangeRequest(BaseModel):
+class PasswordChangeRequest(_PasswordPolicy, BaseModel):
     """Payload for POST /api/v1/users/me/password.
 
     Attributes:
@@ -184,7 +210,7 @@ class PasswordChangeRequest(BaseModel):
     """
 
     current_password: str = Field(min_length=1)
-    new_password: str = Field(min_length=8, max_length=128)
+    new_password: str = Field(min_length=1, max_length=PASSWORD_MAX_LENGTH)
 
     @model_validator(mode="after")
     def _must_differ(self) -> PasswordChangeRequest:
@@ -232,7 +258,7 @@ class ForgotPasswordRequest(BaseModel):
     email: NormalisedEmail
 
 
-class ResetPasswordRequest(BaseModel):
+class ResetPasswordRequest(_PasswordPolicy, BaseModel):
     """Payload for POST /api/v1/auth/reset-password.
 
     Attributes:
@@ -241,7 +267,7 @@ class ResetPasswordRequest(BaseModel):
     """
 
     token: str = Field(min_length=16, max_length=256)
-    new_password: str = Field(min_length=8, max_length=128)
+    new_password: str = Field(min_length=1, max_length=PASSWORD_MAX_LENGTH)
 
 
 class UserResponse(BaseModel):
@@ -257,6 +283,7 @@ class UserResponse(BaseModel):
         organization_id: Workspace owner id for members; null for owners.
         client_id: Client record for ``client`` users; null otherwise.
         created_at: UTC datetime of account creation.
+        mfa_enabled: Whether sign-in requires a second factor.
         legal_name, trade_name, gstin, address1, address2, location, pincode,
         state_code, phone: GST seller profile (null until configured).
     """
@@ -272,6 +299,7 @@ class UserResponse(BaseModel):
     organization_id: int | None = None
     client_id: int | None = None
     created_at: datetime
+    mfa_enabled: bool = False
 
     legal_name: str | None = None
     trade_name: str | None = None
@@ -282,3 +310,58 @@ class UserResponse(BaseModel):
     pincode: str | None = None
     state_code: str | None = None
     phone: str | None = None
+
+
+# ── Second factor ──────────────────────────────────────────────────────────
+
+
+class MfaChallengeResponse(BaseModel):
+    """What ``POST /auth/login`` returns for an account with a second factor.
+
+    Attributes:
+        mfa_required: Always true; lets a client tell this apart from a
+            :class:`TokenResponse` without inspecting field names.
+        mfa_token: Short-lived proof that the password step passed. Opens
+            nothing but ``POST /auth/mfa/verify``.
+        expires_in: Seconds the client has to complete the second step.
+    """
+
+    mfa_required: bool = True
+    mfa_token: str
+    expires_in: int
+
+
+class MfaVerifyRequest(BaseModel):
+    """Payload for POST /api/v1/auth/mfa/verify."""
+
+    mfa_token: str = Field(min_length=1)
+    code: str = Field(min_length=6, max_length=32, description="A TOTP code or a recovery code")
+
+
+class MfaCodeRequest(BaseModel):
+    """A single code, for enabling or disabling the second factor."""
+
+    code: str = Field(min_length=6, max_length=32)
+
+
+class MfaSetupResponse(BaseModel):
+    """Enrolment material for an authenticator app.
+
+    Attributes:
+        secret: The base32 seed, for manual entry.
+        otpauth_url: The same, as the URL authenticator apps scan from a QR code.
+    """
+
+    secret: str
+    otpauth_url: str
+
+
+class MfaEnabledResponse(BaseModel):
+    """Returned once, when the second factor is turned on.
+
+    Attributes:
+        recovery_codes: One-time codes for when the device is lost. Stored only
+            as hashes, so this is the only time they can be shown.
+    """
+
+    recovery_codes: list[str]

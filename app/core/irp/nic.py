@@ -80,6 +80,8 @@ class NicIrpClient:
         password: Portal API password for the taxpayer.
         gstin: The GSTIN the credentials belong to.
         public_key_path: File holding NIC's public key or certificate.
+        public_key_pem: The key or certificate itself, as an alternative to a
+            path — used for credentials stored per workspace.
         timeout_seconds: Per-request timeout.
         max_attempts: Total tries for a retryable failure (1 = no retry).
         transport: Injected for tests; ``None`` uses the real network.
@@ -101,7 +103,8 @@ class NicIrpClient:
         username: str,
         password: str,
         gstin: str,
-        public_key_path: str,
+        public_key_path: str = "",
+        public_key_pem: str | bytes | None = None,
         timeout_seconds: int = 30,
         max_attempts: int = 3,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -115,7 +118,7 @@ class NicIrpClient:
                 ("IRP_USERNAME", username),
                 ("IRP_PASSWORD", password),
                 ("IRP_GSTIN", gstin),
-                ("IRP_PUBLIC_KEY_PATH", public_key_path),
+                ("IRP_PUBLIC_KEY_PATH", public_key_path or public_key_pem),
             )
             if not value
         ]
@@ -124,13 +127,22 @@ class NicIrpClient:
                 "IRP_BACKEND=nic needs " + ", ".join(missing) + " to be set."
             )
 
-        key_file = Path(public_key_path)
-        try:
-            self._public_key = crypto.load_public_key(key_file.read_bytes())
-        except FileNotFoundError as exc:
-            raise IrpConfigurationError(f"IRP public key not found at '{key_file}'.") from exc
-        except ValueError as exc:
-            raise IrpConfigurationError(f"IRP public key at '{key_file}' is unreadable: {exc}") from exc
+        if public_key_pem:
+            # Workspace credentials store the key itself: a path means nothing
+            # across containers.
+            material = public_key_pem.encode("utf-8") if isinstance(public_key_pem, str) else public_key_pem
+            try:
+                self._public_key = crypto.load_public_key(material)
+            except ValueError as exc:
+                raise IrpConfigurationError(f"IRP public key is unreadable: {exc}") from exc
+        else:
+            key_file = Path(public_key_path)
+            try:
+                self._public_key = crypto.load_public_key(key_file.read_bytes())
+            except FileNotFoundError as exc:
+                raise IrpConfigurationError(f"IRP public key not found at '{key_file}'.") from exc
+            except ValueError as exc:
+                raise IrpConfigurationError(f"IRP public key at '{key_file}' is unreadable: {exc}") from exc
 
         self._base_url = base_url.rstrip("/")
         self._client_id = client_id
@@ -182,7 +194,10 @@ class NicIrpClient:
             expired = asyncio.get_running_loop().time() >= self._token_expiry
             if force or expired or self._token is None or self._sek is None:
                 await self._authenticate()
-            assert self._token is not None and self._sek is not None  # noqa: S101 — set by _authenticate
+            if self._token is None or self._sek is None:
+                # _authenticate either sets both or raises; reaching here means
+                # the portal returned a success envelope with no session in it.
+                raise IrpUnavailableError("Authentication succeeded but the portal issued no session.")
             return self._token, self._sek
 
     def _auth_headers(self, token: str | None = None) -> dict[str, str]:

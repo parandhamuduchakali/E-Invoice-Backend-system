@@ -5,7 +5,11 @@ Routes
 POST /api/v1/auth/register          Create a new account (manager; first account = admin).
 POST /api/v1/auth/login             Authenticate; access token in the body, refresh in a cookie (rate limited).
 POST /api/v1/auth/refresh           Exchange the refresh cookie for a new token pair.
-POST /api/v1/auth/logout            Clear the refresh cookie and end the session.
+POST /api/v1/auth/logout            Revoke the refresh token, clear the cookie, end the session.
+POST /api/v1/auth/mfa/verify        Second step of sign-in for accounts with a second factor.
+POST /api/v1/auth/mfa/setup         Begin enrolling an authenticator app (signed in).
+POST /api/v1/auth/mfa/enable        Confirm enrolment with a code; returns recovery codes once.
+POST /api/v1/auth/mfa/disable       Turn the second factor off (needs a current or recovery code).
 POST /api/v1/auth/forgot-password   Email a single-use reset link (always 202; rate limited).
 POST /api/v1/auth/reset-password    Set a new password with the emailed token.
 GET  /api/v1/auth/me                Return the current authenticated user.
@@ -29,7 +33,6 @@ from app.config import get_settings
 from app.core import auth_cookies, rate_limit
 from app.core.dependencies import get_current_user
 from app.core.permissions import workspace_id
-from app.core.security import decode_refresh_token
 from app.database import get_db
 from app.exceptions import AppError
 from app.middleware import caller_ip
@@ -37,6 +40,11 @@ from app.models.audit import AuditAction
 from app.models.user import User
 from app.schemas.user import (
     ForgotPasswordRequest,
+    MfaChallengeResponse,
+    MfaCodeRequest,
+    MfaEnabledResponse,
+    MfaSetupResponse,
+    MfaVerifyRequest,
     RefreshRequest,
     ResetPasswordRequest,
     TokenResponse,
@@ -44,7 +52,7 @@ from app.schemas.user import (
     UserRegisterRequest,
     UserResponse,
 )
-from app.services import audit_service, auth_service, password_reset_service
+from app.services import audit_service, auth_service, mfa_service, password_reset_service
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +118,7 @@ async def register(
 
 @router.post(
     "/login",
-    response_model=TokenResponse,
+    response_model=TokenResponse | MfaChallengeResponse,
     summary="Authenticate and receive access + refresh tokens",
 )
 async def login(
@@ -118,7 +126,7 @@ async def login(
     request: Request,
     response: Response,
     db: AsyncSession = Depends(get_db),
-) -> TokenResponse:
+) -> TokenResponse | MfaChallengeResponse:
     """Authenticate with email and password.
 
     The access token is returned in the body; the refresh token is set as an
@@ -127,6 +135,10 @@ async def login(
 
     Attempts are rate limited per client IP and email (``LOGIN_RATE_LIMIT_*``);
     a successful login resets the counter.  Both outcomes are audited.
+
+    For an account with a second factor the response is an
+    :class:`MfaChallengeResponse` instead: no session is issued until the code
+    is presented at ``POST /auth/mfa/verify``.
 
     Raises:
         401 Unauthorised: When credentials are invalid or account is inactive.
@@ -159,6 +171,11 @@ async def login(
         raise
 
     await rate_limit.reset(key)
+    if isinstance(tokens, MfaChallengeResponse):
+        # Password accepted, session withheld. Not audited as a sign-in: the
+        # sign-in is the successful second step.
+        return tokens
+
     user = await auth_service.load_user(db, payload.email)
     await audit_service.record(
         db,
@@ -169,6 +186,123 @@ async def login(
         actor=user,
     )
     return auth_cookies.attach(response, tokens)
+
+
+@router.post("/mfa/verify", response_model=TokenResponse, summary="Complete sign-in with a second factor")
+async def mfa_verify(
+    payload: MfaVerifyRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> TokenResponse:
+    """Trade the challenge from ``/login`` plus a TOTP or recovery code for a session.
+
+    Rate limited like login, keyed on the caller's address: the challenge token
+    is short-lived, but six digits must not be guessable inside its lifetime.
+
+    Raises:
+        401 Unauthorised: Wrong or replayed code, or an expired challenge.
+        429 Too Many Requests: Too many attempts from one address.
+    """
+    await rate_limit.check(f"mfa|{_client_ip(request)}")
+    try:
+        tokens, user, kind = await auth_service.complete_mfa_login(db, payload.mfa_token, payload.code)
+    except AppError as exc:
+        await audit_service.record_detached(
+            action=AuditAction.MFA_FAILED,
+            entity_type="auth",
+            summary=f"Second-factor check failed: {exc.message}",
+        )
+        raise
+    await audit_service.record(
+        db,
+        action=AuditAction.LOGIN_SUCCEEDED,
+        entity_type="auth",
+        entity_id=user.id,
+        summary=f"Signed in as '{user.email}' with a second factor ({kind}).",
+        actor=user,
+        changes=audit_service.context(second_factor=kind),
+    )
+    return auth_cookies.attach(response, tokens)
+
+
+@router.post("/mfa/setup", response_model=MfaSetupResponse, summary="Begin enrolling an authenticator app")
+async def mfa_setup(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MfaSetupResponse:
+    """Generate a seed and return it for the user's authenticator app.
+
+    Nothing changes about sign-in until ``/mfa/enable`` confirms a code from
+    the app, so an abandoned enrolment cannot lock anyone out.
+
+    Raises:
+        422 Unprocessable Entity: The second factor is already enabled.
+    """
+    secret, url = mfa_service.begin_enrolment(current_user)
+    await db.flush()
+    return MfaSetupResponse(secret=secret, otpauth_url=url)
+
+
+@router.post("/mfa/enable", response_model=MfaEnabledResponse, summary="Turn the second factor on")
+async def mfa_enable(
+    payload: MfaCodeRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MfaEnabledResponse:
+    """Confirm the authenticator produces valid codes, then require it at sign-in.
+
+    Returns the recovery codes **once**; they are stored only as hashes.
+
+    Raises:
+        401 Unauthorised: The code did not verify.
+        422 Unprocessable Entity: No enrolment in progress, or already enabled.
+    """
+    codes = mfa_service.confirm_enrolment(current_user, payload.code)
+    await db.flush()
+    await audit_service.record(
+        db,
+        action=AuditAction.MFA_ENABLED,
+        entity_type="user",
+        entity_id=current_user.id,
+        summary="Enabled two-factor authentication.",
+        actor=current_user,
+        workspace_id=workspace_id(current_user),
+    )
+    return MfaEnabledResponse(recovery_codes=codes)
+
+
+@router.post(
+    "/mfa/disable",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+    response_class=Response,
+    summary="Turn the second factor off",
+)
+async def mfa_disable(
+    payload: MfaCodeRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Disable the second factor. Needs a current TOTP code or a recovery code,
+    so a stolen session alone cannot remove the protection.
+
+    Raises:
+        401 Unauthorised: The code did not verify.
+        422 Unprocessable Entity: The second factor is not enabled.
+    """
+    mfa_service.disable(current_user, payload.code)
+    await db.flush()
+    await audit_service.record(
+        db,
+        action=AuditAction.MFA_DISABLED,
+        entity_type="user",
+        entity_id=current_user.id,
+        summary="Disabled two-factor authentication.",
+        actor=current_user,
+        workspace_id=workspace_id(current_user),
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/refresh", response_model=TokenResponse, summary="Refresh the session")
@@ -211,9 +345,10 @@ async def logout(
 
     Deliberately unauthenticated and always ``204``: a client whose access
     token has already expired must still be able to drop its cookie, and a
-    caller with no session has nothing to report.  The access token is
-    stateless and simply falls out of the SPA's memory; to revoke every
-    outstanding token at once, change the password, which bumps
+    caller with no session has nothing to report.  The refresh token is
+    revoked server-side so a copy taken earlier is useless from now on; the
+    access token is stateless and simply falls out of the SPA's memory. To
+    revoke every outstanding token at once, change the password, which bumps
     ``token_version``.
     """
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -221,21 +356,18 @@ async def logout(
 
     cookie = request.cookies.get(get_settings().refresh_cookie_name)
     if cookie:
-        try:
-            email = decode_refresh_token(cookie).get("sub")
-        except AppError:
-            email = None  # expired or forged: nothing to attribute the event to
-        if email:
-            user = await auth_service.load_user(db, email)
-            if user is not None:
-                await audit_service.record(
-                    db,
-                    action=AuditAction.LOGOUT,
-                    entity_type="auth",
-                    entity_id=user.id,
-                    summary=f"Signed out '{email}'.",
-                    actor=user,
-                )
+        # Revoked server-side, not merely dropped by the browser: a copy of the
+        # cookie taken earlier stops working now, not when it expires.
+        user = await auth_service.revoke_refresh_token(db, cookie)
+        if user is not None:
+            await audit_service.record(
+                db,
+                action=AuditAction.LOGOUT,
+                entity_type="auth",
+                entity_id=user.id,
+                summary=f"Signed out '{user.email}'; refresh token revoked.",
+                actor=user,
+            )
     return response
 
 

@@ -78,13 +78,53 @@ def test_default_secret_key_rejected_outside_development() -> None:
         with pytest.raises(ValueError, match="built-in development key"):
             Settings(environment=environment)
 
-    # A real key of its own is accepted everywhere.
+    # A real key of its own is accepted everywhere. Production also has to be
+    # configured for a fleet (see test_production_refuses_single_process_defaults).
     strong = "x" * 48
-    assert Settings(environment="production", secret_key=strong).secret_key == strong
+    fleet = {"redis_url": "redis://redis:6379/0", "storage_backend": "s3", "allowed_hosts": "api.example.com"}
+    assert Settings(environment="production", secret_key=strong, **fleet).secret_key == strong
 
     # The length floor still applies.
     with pytest.raises(ValueError, match="at least 32 characters"):
         Settings(environment="development", secret_key="too-short")
+
+
+# ── 1b. Production refuses the single-process defaults ──────────────────────
+
+
+def test_production_refuses_single_process_defaults() -> None:
+    """The README used to *warn* that local storage, in-process OCR and the
+    in-memory limiter are wrong for more than one replica. Now the app refuses
+    to start that way unless told a single instance is intended."""
+    strong = "x" * 48
+
+    with pytest.raises(ValueError, match="REDIS_URL is empty"):
+        Settings(environment="production", secret_key=strong, allowed_hosts="api.example.com")
+    with pytest.raises(ValueError, match="STORAGE_BACKEND is 'local'"):
+        Settings(
+            environment="production", secret_key=strong, allowed_hosts="api.example.com",
+            redis_url="redis://redis:6379/0",
+        )
+    # Host filtering is required outright; "*" is an explicit choice, not an omission.
+    with pytest.raises(ValueError, match="ALLOWED_HOSTS is empty"):
+        Settings(
+            environment="production", secret_key=strong,
+            redis_url="redis://redis:6379/0", storage_backend="s3",
+        )
+    assert Settings(
+        environment="production", secret_key=strong,
+        redis_url="redis://redis:6379/0", storage_backend="s3", allowed_hosts="*",
+    ).hosts_list == ["*"]
+
+    # The escape hatch: one instance, on purpose, still has to name its hosts.
+    single = Settings(
+        environment="production", secret_key=strong, single_instance_ok=True,
+        allowed_hosts="api.example.com",
+    )
+    assert single.storage_backend == "local" and not single.uses_redis
+
+    # Development is untouched — it is where the defaults are right.
+    assert Settings(environment="development").storage_backend == "local"
 
 
 # ── 2 & 10. Uploads cannot become active content, headers cannot be broken ──
