@@ -141,8 +141,15 @@ async def _enrol(client: AsyncClient, headers: dict[str, str]) -> tuple[str, lis
     used = totp.code(secret)
     enabled = await client.post(f"{AUTH}/mfa/enable", json={"code": used}, headers=headers)
     assert enabled.status_code == 200, enabled.text
-    codes = enabled.json()["recovery_codes"]
+    body = enabled.json()
+    codes = body["recovery_codes"]
     assert len(codes) == totp.RECOVERY_CODE_COUNT
+    # Enrolling revokes every session opened before the second factor existed,
+    # this one included, so the endpoint hands back a replacement pair. A client
+    # that ignores it is signed out on its next request; the caller's headers are
+    # updated in place so the rest of the test uses the new token.
+    assert body["access_token"] and body["expires_in"] > 0
+    headers["Authorization"] = f"Bearer {body['access_token']}"
     return secret, codes, used
 
 

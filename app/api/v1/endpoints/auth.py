@@ -72,13 +72,23 @@ def _client_ip(request: Request) -> str:
 
 
 def _frontend_base_url(request: Request) -> str:
-    """Where password-reset links should point: ``FRONTEND_URL`` if set, else the caller's origin."""
-    configured = get_settings().frontend_url.strip()
+    """Where password-reset links point.
+
+    ``FRONTEND_URL`` decides it, and production refuses to start without one.
+    The fallback is deliberately narrow: ``/forgot-password`` is unauthenticated,
+    so anyone who can reach it could otherwise put their own host in a real
+    user's reset email and be handed the token when the victim clicks. CORS does
+    not stop that — it constrains browsers, not ``curl``. So the ``Origin`` is
+    honoured only when this deployment already lists it, and ``Referer`` (just as
+    forgeable, and it leaks paths) is not consulted at all.
+    """
+    settings = get_settings()
+    configured = settings.frontend_url.strip()
     if configured:
-        return configured
-    origin = request.headers.get("origin") or request.headers.get("referer")
-    if origin:
-        return origin.split("?")[0].rstrip("/").removesuffix("/login").removesuffix("/forgot-password")
+        return configured.rstrip("/")
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if origin and origin in {allowed.rstrip("/") for allowed in settings.origins_list}:
+        return origin
     return str(request.base_url).rstrip("/")
 
 
@@ -247,6 +257,7 @@ async def mfa_setup(
 @router.post("/mfa/enable", response_model=MfaEnabledResponse, summary="Turn the second factor on")
 async def mfa_enable(
     payload: MfaCodeRequest,
+    response: Response,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> MfaEnabledResponse:
@@ -254,22 +265,31 @@ async def mfa_enable(
 
     Returns the recovery codes **once**; they are stored only as hashes.
 
+    Every session opened before this call is revoked, since none of them ever
+    met the second factor — people turn this on precisely when they suspect
+    someone else is in the account. The caller gets a replacement pair in the
+    response and the usual refresh cookie, so enrolment does not sign them out.
+
     Raises:
         401 Unauthorised: The code did not verify.
         422 Unprocessable Entity: No enrolment in progress, or already enabled.
     """
     codes = mfa_service.confirm_enrolment(current_user, payload.code)
     await db.flush()
+    tokens = auth_service.issue_tokens(current_user)
     await audit_service.record(
         db,
         action=AuditAction.MFA_ENABLED,
         entity_type="user",
         entity_id=current_user.id,
-        summary="Enabled two-factor authentication.",
+        summary="Enabled two-factor authentication; sessions opened before it were revoked.",
         actor=current_user,
         workspace_id=workspace_id(current_user),
     )
-    return MfaEnabledResponse(recovery_codes=codes)
+    auth_cookies.attach(response, tokens)
+    return MfaEnabledResponse(
+        recovery_codes=codes, access_token=tokens.access_token, expires_in=tokens.expires_in
+    )
 
 
 @router.post(
@@ -339,6 +359,7 @@ async def refresh(
 )
 async def logout(
     request: Request,
+    payload: RefreshRequest | None = None,
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Clear the refresh cookie so the session cannot be renewed.
@@ -354,11 +375,14 @@ async def logout(
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
     auth_cookies.clear(response)
 
-    cookie = request.cookies.get(get_settings().refresh_cookie_name)
-    if cookie:
-        # Revoked server-side, not merely dropped by the browser: a copy of the
-        # cookie taken earlier stops working now, not when it expires.
-        user = await auth_service.revoke_refresh_token(db, cookie)
+    # The body is read as well as the cookie, so an integration running with
+    # REFRESH_TOKEN_IN_BODY can revoke its token instead of waiting a week for
+    # it to expire on its own.
+    presented = auth_cookies.presented(request, payload)
+    if presented:
+        # Revoked server-side, not merely dropped by the browser: a copy taken
+        # earlier stops working now, not when it expires.
+        user = await auth_service.revoke_refresh_token(db, presented)
         if user is not None:
             await audit_service.record(
                 db,

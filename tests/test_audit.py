@@ -16,6 +16,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import gst
 from app.models.audit import AuditAction, AuditEvent, AuditImmutableError
 from app.services import audit_service
 from tests.conftest import register_and_login
@@ -24,6 +25,20 @@ AUTH = "/api/v1/auth"
 AUDIT = "/api/v1/audit/"
 CLIENTS = "/api/v1/clients/"
 INVOICES = "/api/v1/invoices/"
+
+def irn_for(invoice: dict, seller_gstin: str) -> str:
+    """The IRN the portal would issue for this document.
+
+    It is a SHA-256 over the seller GSTIN, financial year, document type and
+    document number, so a manually entered one is checked rather than trusted.
+    """
+    return gst.compute_irn(
+        seller_gstin,
+        gst.financial_year(invoice["issue_date"]),
+        invoice.get("document_type", "INV"),
+        invoice["invoice_number"],
+    )
+
 USERS = "/api/v1/users/"
 PASSWORD = "securepassword123"
 
@@ -139,7 +154,7 @@ async def test_recording_the_irn_is_audited_without_the_signed_qr(
     created_client = await make_client(client, auth_headers)
     invoice = await make_invoice(client, auth_headers, created_client["id"])
 
-    irn = "a" * 64
+    irn = irn_for(invoice, "27AAPFU0939F1ZV")
     recorded = await client.post(
         f"{INVOICES}{invoice['id']}/irn",
         json={

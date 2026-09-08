@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.exceptions import ConflictError, NotFoundError, PermissionDeniedError
 from app.models.client import Client
 from app.models.invoice import Invoice
+from app.models.user import User
 from app.schemas.client import ClientCreateRequest, ClientResponse, ClientUpdateRequest
 
 logger = logging.getLogger(__name__)
@@ -234,6 +235,18 @@ async def delete_client(
     invoice_count = (
         await db.execute(select(func.count(Invoice.id)).where(Invoice.client_id == client_id))
     ).scalar_one()
+    portal_users = (
+        await db.execute(select(func.count(User.id)).where(User.client_id == client_id))
+    ).scalar_one()
+    if portal_users:
+        # A client user can only ever see this one client. Delete the row and
+        # they keep signing in to a portal that shows nothing and cannot be
+        # repointed — client_id has no foreign key to catch it for us.
+        raise ConflictError(
+            f"Client '{client.name}' has {portal_users} portal user(s) linked to it. Reassign or "
+            "deactivate them first; deleting the client would leave them signed in with no access."
+        )
+
     if invoice_count:
         raise ConflictError(
             f"Client '{client.name}' has {invoice_count} invoice(s) and cannot be deleted. "

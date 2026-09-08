@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 
 from app.config import Settings
+from app.core import gst
 from app.core.ocr_engine import OcrLine, get_ocr_engine
 from app.core.rate_limit import login_limiter
 from app.main import app as fastapi_app
@@ -30,6 +31,22 @@ from tests.conftest import register_and_login
 AUTH = "/api/v1/auth"
 CLIENTS = "/api/v1/clients/"
 INVOICES = "/api/v1/invoices/"
+
+def irn_for(invoice: dict, seller_gstin: str) -> str:
+    """The IRN the portal would issue for this document.
+
+    An IRN is a SHA-256 over the seller GSTIN, financial year, document type and
+    document number, so a manually entered one can be checked rather than
+    trusted. Tests supply the real value, as a user copying it from the portal
+    would.
+    """
+    return gst.compute_irn(
+        seller_gstin,
+        gst.financial_year(invoice["issue_date"]),
+        invoice.get("document_type", "INV"),
+        invoice["invoice_number"],
+    )
+
 DOCS = "/api/v1/documents/"
 PASSWORD = "securepassword123"
 
@@ -491,7 +508,11 @@ async def test_irn_locked_invoice_keeps_its_filed_totals(client: AsyncClient) ->
 
     recorded = await client.post(
         f"{INVOICES}{invoice['id']}/irn",
-        json={"irn": "a" * 64, "ack_no": "112", "ack_date": "2026-01-02 10:00:00"},
+        json={
+            "irn": irn_for(invoice, "27AAPFU0939F1ZV"),
+            "ack_no": "112",
+            "ack_date": "2026-01-02 10:00:00",
+        },
         headers=headers,
     )
     assert recorded.status_code == 200, recorded.text

@@ -274,7 +274,9 @@ async def test_upload_enqueues_to_redis_when_configured(client, monkeypatch) -> 
         assert owner_id > 0
         # The worker rebuilds PreprocessOptions from this, so it has to be plain data.
         assert isinstance(options["preprocess_options"], dict)
-        assert set(options) == {"dpi", "max_pages", "max_mb", "use_text_layer", "preprocess_options"}
+        assert set(options) == {"dpi", "max_pages", "max_mb", "use_text_layer", "preprocess_options", "pipeline"}
+        # The worker resolves the pipeline by name; only a name may cross Redis.
+        assert options["pipeline"] == "rules"
     finally:
         monkeypatch.setattr(get_settings(), "redis_url", "")
         fastapi_app.dependency_overrides.pop(get_ocr_engine, None)

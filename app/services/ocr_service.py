@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 from app.core import gst
 from app.core.ocr_engine import OcrEngine, OcrLine
 from app.exceptions import BadRequestError, PayloadTooLargeError
+from app.services.document_classifier import KIND_LABELS, Classification, classify
 from app.services.invoice_fields import StructuredInvoice, extract_structured
 
 __all__ = ["OcrEngine"]  # re-exported for type hints in callers
@@ -320,13 +321,25 @@ def parse_with_document_parser(data: bytes, filename: str, parser: Any, max_page
     """Runs a whole-document backend (e.g. LlamaParse) instead of the local pipeline.
 
     The document is sent as-is — no rasterisation or OpenCV clean-up happens
-    locally — and each returned page becomes an :class:`OcrPage` whose lines are
-    the parser's text lines (confidence 1.0, no bounding boxes).
+    locally — and each returned page becomes an :class:`OcrPage`. A parser that
+    returns geometry (Azure Vision) yields positioned lines, so the item table
+    can be rebuilt; one that returns only text (LlamaParse) yields lines with
+    confidence 1.0 and no boxes.
     """
+    # A parser that can limit its own work is told the limit; the slice still
+    # applies, because not every parser honours it.
+    try:
+        parsed_pages = parser.parse_document(data, filename, max_pages)
+    except TypeError:
+        parsed_pages = parser.parse_document(data, filename)
     pages: list[OcrPage] = []
-    for parsed in parser.parse_document(data, filename)[:max_pages]:
-        lines = [OcrLine(text=t, confidence=1.0) for t in parsed.text.splitlines() if t.strip()]
-        pages.append(OcrPage(parsed.page_number, 0, 0, 0.0, lines))
+    for parsed in parsed_pages[:max_pages]:
+        if getattr(parsed, "lines", None):
+            lines = list(parsed.lines)
+        else:
+            lines = [OcrLine(text=t, confidence=1.0) for t in parsed.text.splitlines() if t.strip()]
+        width, height = getattr(parsed, "width", 0), getattr(parsed, "height", 0)
+        pages.append(OcrPage(parsed.page_number, width, height, 0.0, lines))
         logger.info("%s page %d: %d lines.", parser.name, parsed.page_number, len(lines))
     return OcrDocument(
         filename=filename,
@@ -1052,6 +1065,15 @@ class ExtractedInvoiceFields:
             flat lists above stay as they are: they answer "what is on the
             page", which is still the right question for a reviewer scanning
             for anything the role assignment missed.
+        classification: What kind of document this is (tax invoice, credit
+            note, purchase order, ...) with the cues that decided it. Read it
+            before trusting anything else here: a purchase order yields a
+            perfectly plausible-looking set of invoice fields.
+        extraction_method: ``rules`` (label vocabularies, layout, table grid)
+            or ``ai`` (Azure OpenAI, grounded against the OCR text).
+        extraction_notes: What the pipeline wants the reviewer to know: a
+            value the model proposed that was not on the page, a fallback
+            from AI to rules, a printed charge the form has no field for.
     """
 
     gstins: list[str] = field(default_factory=list)
@@ -1071,6 +1093,9 @@ class ExtractedInvoiceFields:
     line_items: list[ExtractedLineItem] = field(default_factory=list)
     key_values: dict[str, list[str]] = field(default_factory=dict)
     structured: StructuredInvoice = field(default_factory=StructuredInvoice)
+    classification: Classification = field(default_factory=lambda: classify(""))
+    extraction_method: str = "rules"
+    extraction_notes: list[str] = field(default_factory=list)
 
 
 def _to_amount(raw: str) -> float | None:
@@ -1303,6 +1328,32 @@ def extract_invoice_fields(
         if code.isalpha():
             fields.currency = code
             break
+
+    # -- What kind of document is this? Decided last, because it weighs the
+    # words on the page together with the tax structure the passes above
+    # found. The UI reads this first.
+    totals = fields.structured.totals
+    fields.classification = classify(
+        text,
+        gstins=len(fields.gstins),
+        hsn_codes=len(fields.hsn_codes),
+        has_tax_totals=any(
+            value is not None
+            for value in (totals.assessable_value, totals.igst_value, totals.cgst_value, totals.sgst_value)
+        ),
+    )
+    document = fields.structured.document
+    if document.document_type is None and fields.classification.document_type:
+        # The title pass looks at the top forty fragments for an exact title;
+        # the classifier also weighs body cues, so it can name the type when
+        # the title pass could not. Same answer when both found one.
+        document.document_type = fields.classification.document_type
+        # Only a decisive title is the document's own wording. The weak cues
+        # match words like the "Bill" of "Bill To:", which is not a title and
+        # must not be shown to the reviewer as one.
+        document.document_type_label = (
+            fields.classification.title_text or KIND_LABELS[fields.classification.kind]
+        )
 
     return fields
 

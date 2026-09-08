@@ -217,6 +217,15 @@ async def update_member(
     if target.id == actor.id and ("role" in updates or updates.get("is_active") is False):
         raise PermissionDeniedError("You cannot change your own role or deactivate yourself.")
 
+    # A workspace owner has no organization_id — they *are* the workspace. Every
+    # member of it passes the visibility check above, so without this a second
+    # manager could deactivate or demote the owner and lock the workspace out of
+    # its own seller profile and IRP credentials, with nobody left to undo it.
+    if target.organization_id is None and target.id != actor.id and actor.role != UserRole.ADMIN:
+        raise PermissionDeniedError(
+            "Only an administrator can change the workspace owner's account."
+        )
+
     new_role = updates.get("role", target.role)
     if "role" in updates and updates["role"] is not None:
         _check_role_assignable(actor, updates["role"])

@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.database import Base, enable_sqlite_foreign_keys, get_db
 from app.main import app
-from app.services import audit_service
+from app.services import audit_service, document_service
 from app.services.invoice_service import reset_overdue_cache
 
 # ── In-memory test database ───────────────────────────────────────────────
@@ -41,6 +41,9 @@ TestSession = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_com
 # app/services/audit_service.record_detached), which the get_db override cannot
 # reach. Point it at the test engine or those writes go to einvoice.db.
 audit_service.session_factory = TestSession
+# Same for background OCR: process_document and fail_document open their own
+# sessions, so without this a scan started in a test lands in einvoice.db.
+document_service.session_factory = TestSession
 
 
 @pytest_asyncio.fixture(autouse=True)

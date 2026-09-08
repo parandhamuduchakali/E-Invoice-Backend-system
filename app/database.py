@@ -120,10 +120,17 @@ async def init_db() -> None:
             user,
         )
 
-        async with engine.begin() as conn:
-            if engine.dialect.name == "sqlite":
+        # SQLite only. On PostgreSQL create_all would build every table with no
+        # alembic_version row, so the append-only trigger from e5f2a7c93b18 is
+        # never installed and the next `alembic upgrade head` fails with
+        # "relation already exists". There, migrations own the schema — the
+        # Dockerfile runs them before the app starts.
+        if engine.dialect.name == "sqlite":
+            async with engine.begin() as conn:
                 await conn.run_sync(sqlite_auto_migrate)
-            await conn.run_sync(Base.metadata.create_all)
+                await conn.run_sync(Base.metadata.create_all)
+        else:
+            logger.info("Schema on %s is managed by Alembic; skipping create_all.", engine.dialect.name)
 
         # Roles were introduced after the first accounts existed: guarantee an
         # admin.  Email normalisation likewise arrived after some accounts were
@@ -136,8 +143,13 @@ async def init_db() -> None:
             promoted = await ensure_admin_exists(session)
             await normalise_user_emails(session)
             # Background OCR dies with the process; anything left mid-flight
-            # would otherwise stay 'pending' for ever.
-            await reset_orphaned_documents(session)
+            # would otherwise stay 'pending' for ever. With Redis the queue
+            # outlives us and arq re-delivers a job whose worker died, so only
+            # rows too old for any queue to still be holding are released —
+            # otherwise every restart of an API replica would fail the backlog.
+            await reset_orphaned_documents(
+                session, older_than_seconds=3600 if get_settings().uses_redis else None
+            )
             # Revocation rows outlive their usefulness once the token expires.
             await prune_revoked_tokens(session)
             await session.commit()

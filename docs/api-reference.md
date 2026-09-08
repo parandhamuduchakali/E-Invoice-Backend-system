@@ -175,9 +175,12 @@ access token is stateless and simply falls out of the SPA's memory. To
 revoke every outstanding token at once, change the password, which bumps
 ``token_version``.
 
+**Request body** (`application/json`): `RefreshRequest` or `null`
+
 | Status | Body |
 |---|---|
 | `204` | Successful Response |
+| `422` | `HTTPValidationError` |
 
 ### `GET /api/v1/auth/me`
 
@@ -214,6 +217,11 @@ Raises:
 Confirm the authenticator produces valid codes, then require it at sign-in.
 
 Returns the recovery codes **once**; they are stored only as hashes.
+
+Every session opened before this call is revoked, since none of them ever
+met the second factor — people turn this on precisely when they suspect
+someone else is in the account. The caller gets a replacement pair in the
+response and the usual refresh cookie, so enrolment does not sign them out.
 
 Raises:
     401 Unauthorised: The code did not verify.
@@ -482,6 +490,7 @@ Raises:
 | `binarize` | query | no | `boolean` | Adaptive threshold (helps noisy scans) |
 | `use_text_layer` | query | no | `boolean` | For PDFs with selectable text, use it |
 | `dpi` | query | no | `integer` or `null` | PDF render DPI |
+| `pipeline` | query | no | `string` or `null` | Extraction pipeline: rules (OCR + rule-based) or ai (Azure Vision + Azure OpenAI). Default from EXTRACTION_PIPELINE; GET /ocr/status lists availability. |
 | `X-Workspace-Id` | header | no | `integer` or `null` |  |
 
 **Request body** (`multipart/form-data`): `Body_upload_document_api_v1_documents__post`
@@ -547,20 +556,27 @@ a sanitised ``filename`` so a crafted name cannot inject header syntax.
 
 **Re-run OCR on a stored document**
 
-Runs the OCR pipeline again on the stored file (e.g. after a failure or an engine change).
+Queue the stored file to be read again — after a failure, or with the other pipeline.
+
+Answers ``202`` and processes in the background, exactly as the upload does.
+Running it inside the request would hold a connection and a worker thread
+for the whole parse, and in the deployment that matters the API is not the
+machine with the OCR models on it. Poll ``GET /documents/{id}``.
 
 Raises:
     404 Not Found: Unknown document or missing file.
-    4xx/503: The pipeline's own errors; the document is marked ``failed`` with the reason.
+    400 Bad Request: A pipeline this server cannot run.
+    409 Conflict: Already queued.
 
 | Parameter | In | Required | Type | Description |
 |---|---|:-:|---|---|
 | `document_id` | path | yes | `integer` |  |
+| `pipeline` | query | no | `string` or `null` | Extraction pipeline: rules or ai. Default from EXTRACTION_PIPELINE. |
 | `X-Workspace-Id` | header | no | `integer` or `null` |  |
 
 | Status | Body |
 |---|---|
-| `200` | `OcrDocumentResponse` |
+| `202` | `DocumentResponse` |
 | `422` | `HTTPValidationError` |
 
 ---
@@ -970,6 +986,7 @@ Raises:
 | `binarize` | query | no | `boolean` | Adaptive threshold (helps noisy scans) |
 | `use_text_layer` | query | no | `boolean` | For PDFs with selectable text, use it instead of OCR |
 | `dpi` | query | no | `integer` or `null` | PDF render DPI |
+| `pipeline` | query | no | `string` or `null` | Extraction pipeline: rules or ai. |
 | `X-Workspace-Id` | header | no | `integer` or `null` |  |
 
 **Request body** (`multipart/form-data`): `Body_extract_text_api_v1_ocr_extract_post`
@@ -1145,7 +1162,7 @@ whose database is gone instead of serving 500s from it.
 
 ## Schemas
 
-63 models. Field types are the ones the API validates against.
+66 models. Field types are the ones the API validates against.
 
 ### `AuditEventResponse`
 
@@ -1286,6 +1303,20 @@ Aggregated statistics returned by the dashboard endpoint.
 | `pincode` | `string` | yes |
 | `state_code` | `string` | yes |
 
+### `DocumentClassificationResponse`
+
+What kind of document the scan is, decided before the fields are read.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `kind` | `DocumentKind` | yes |
+| `label` | `string` | yes |
+| `confidence` | `number` | yes |
+| `invoice_like` | `boolean` | yes |
+| `document_type` | `string` or `null` | yes |
+| `evidence` | list of `string` | no |
+| `runner_up` | `DocumentKind` or `null` | no |
+
 ### `DocumentDetailsResponse`
 
 The document's own identity and the transaction it describes.
@@ -1307,6 +1338,12 @@ The document's own identity and the transaction it describes.
 | `place_of_supply_code` | `string` or `null` | no |
 | `reverse_charge` | `boolean` or `null` | no |
 | `currency` | `string` or `null` | no |
+
+### `DocumentKind`
+
+The kinds an upload is sorted into.
+
+One of: `tax_invoice`, `credit_note`, `debit_note`, `bill_of_supply`, `proforma_invoice`, `purchase_order`, `delivery_challan`, `receipt`, `eway_bill`, `other`
 
 ### `DocumentResponse`
 
@@ -1377,23 +1414,26 @@ Best-effort structured values found in the recognised text.
 
 | Field | Type | Required |
 |---|---|:-:|
-| `gstins` | list of `string` | yes |
-| `invalid_gstins` | list of `string` | yes |
-| `invoice_numbers` | list of `string` | yes |
-| `dates` | list of `string` | yes |
-| `amounts` | list of `number` | yes |
-| `total_amount` | `number` or `null` | yes |
-| `hsn_codes` | list of `string` | yes |
-| `gst_rates` | list of `number` | yes |
-| `irn` | `string` or `null` | yes |
-| `place_of_supply` | `string` or `null` | yes |
-| `place_of_supply_code` | `string` or `null` | yes |
-| `state_codes` | list of `string` | yes |
-| `reverse_charge` | `boolean` or `null` | yes |
-| `currency` | `string` or `null` | yes |
+| `gstins` | list of `string` | no |
+| `invalid_gstins` | list of `string` | no |
+| `invoice_numbers` | list of `string` | no |
+| `dates` | list of `string` | no |
+| `amounts` | list of `number` | no |
+| `total_amount` | `number` or `null` | no |
+| `hsn_codes` | list of `string` | no |
+| `gst_rates` | list of `number` | no |
+| `irn` | `string` or `null` | no |
+| `place_of_supply` | `string` or `null` | no |
+| `place_of_supply_code` | `string` or `null` | no |
+| `state_codes` | list of `string` | no |
+| `reverse_charge` | `boolean` or `null` | no |
+| `currency` | `string` or `null` | no |
 | `line_items` | list of `ExtractedLineItemResponse` | no |
-| `key_values` | `object` | yes |
-| `structured` | `StructuredInvoiceResponse` | yes |
+| `key_values` | `object` | no |
+| `structured` | `StructuredInvoiceResponse` | no |
+| `classification` | `DocumentClassificationResponse` | no |
+| `extraction_method` | `string` | no |
+| `extraction_notes` | list of `string` | no |
 
 ### `ExtractedLineItemResponse`
 
@@ -1722,6 +1762,9 @@ Returned once, when the second factor is turned on.
 | Field | Type | Required |
 |---|---|:-:|
 | `recovery_codes` | list of `string` | yes |
+| `access_token` | `string` | yes |
+| `token_type` | `string` | no |
+| `expires_in` | `integer` | yes |
 
 ### `MfaSetupResponse`
 
@@ -1793,6 +1836,8 @@ Whether the OCR stack is installed and how it is configured.
 | `dpi` | `integer` | yes |
 | `max_file_mb` | `integer` | yes |
 | `max_pages` | `integer` | yes |
+| `default_pipeline` | `string` | no |
+| `pipelines` | list of `PipelineInfoResponse` | no |
 
 ### `PaginatedAuditEvents`
 
@@ -1842,6 +1887,21 @@ Payload for POST /api/v1/users/me/password.
 | `current_password` | `string` | yes |
 | `new_password` | `string` | yes |
 
+### `PipelineInfoResponse`
+
+One of the two extraction pipelines and whether this server can run it.
+
+| Field | Type | Required |
+|---|---|:-:|
+| `name` | `string` | yes |
+| `label` | `string` | yes |
+| `available` | `boolean` | yes |
+| `reason` | `string` | yes |
+| `ocr` | `string` | yes |
+| `extractor` | `string` | yes |
+| `data_leaves_server` | `boolean` | yes |
+| `description` | `string` | yes |
+
 ### `RefreshRequest`
 
 Optional payload for POST /api/v1/auth/refresh.
@@ -1880,12 +1940,12 @@ The e-invoice field set with every value attributed to its role.
 
 | Field | Type | Required |
 |---|---|:-:|
-| `document` | `DocumentDetailsResponse` | yes |
-| `supplier` | `PartyDetailsResponse` | yes |
-| `recipient` | `PartyDetailsResponse` | yes |
-| `shipping` | `PartyDetailsResponse` | yes |
-| `dispatch` | `PartyDetailsResponse` | yes |
-| `totals` | `TaxTotalsResponse` | yes |
+| `document` | `DocumentDetailsResponse` | no |
+| `supplier` | `PartyDetailsResponse` | no |
+| `recipient` | `PartyDetailsResponse` | no |
+| `shipping` | `PartyDetailsResponse` | no |
+| `dispatch` | `PartyDetailsResponse` | no |
+| `totals` | `TaxTotalsResponse` | no |
 | `warnings` | list of `string` | no |
 | `evidence` | list of `FieldEvidenceResponse` | no |
 

@@ -13,11 +13,11 @@ import logging
 import time
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -35,9 +35,20 @@ from app.exceptions import (
 from app.models.document import Document, DocumentStatus
 from app.models.invoice import Invoice
 from app.schemas.document import DocumentResponse, DocumentSummary
+from app.schemas.ocr import normalise_extracted_fields
 from app.services import ocr_service
 
 logger = logging.getLogger(__name__)
+
+#: Session factory for work that outlives the request that started it.
+#:
+#: Background OCR and the worker open their own sessions, so they cannot use the
+#: caller's. Naming the factory here — rather than reaching for
+#: ``AsyncSessionLocal`` directly — is what lets the test suite point this work
+#: at the test database; without it, every background scan in a test run writes
+#: to the development ``einvoice.db``. :mod:`app.services.audit_service` does
+#: the same thing for the same reason.
+session_factory = AsyncSessionLocal
 
 
 def _safe_suffix(filename: str) -> str:
@@ -123,15 +134,48 @@ async def store_upload(
     return document, False
 
 
-def run_ocr(document: Document, data: bytes, engine: Any, **options: Any) -> dict[str, Any]:
+def _extract_fields(document: Document, result: ocr_service.OcrDocument, llm: Any) -> ocr_service.ExtractedInvoiceFields:
+    """Rule-based extraction, or the AI pipeline with the rules as its safety net.
+
+    A model that is down, rate limited or answering nonsense must not turn a
+    readable document into a failed one: the rules run instead and the result
+    says so in ``extraction_notes``. That covers unexpected exceptions too — a
+    shape the mapper did not anticipate is a bug worth logging, but not a reason
+    to fail a document the local extractor can read perfectly well.
+    """
+    if llm is None:
+        return ocr_service.extract_invoice_fields(result.full_text, pages=result.pages)
+    from app.services import llm_fields
+
+    try:
+        return llm_fields.extract(result, llm)
+    except AppError as exc:
+        reason = exc.message
+        logger.warning("AI extraction failed for document id=%d (%s); using the rules.", document.id, reason)
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        logger.exception("AI extraction raised for document id=%d; using the rules.", document.id)
+    fields = ocr_service.extract_invoice_fields(result.full_text, pages=result.pages)
+    fields.extraction_notes.append(
+        f"The AI pipeline was requested but failed ({reason}) — this is the rule-based result instead."
+    )
+    return fields
+
+
+def run_ocr(document: Document, data: bytes, engine: Any, *, llm: Any = None, **options: Any) -> dict[str, Any]:
     """Runs the OCR pipeline on stored bytes and records the outcome on the document.
+
+    Args:
+        engine: The OCR backend to read the pages with.
+        llm: An Azure OpenAI extractor for the ``ai`` pipeline; None for the rules.
+        options: Passed to :func:`ocr_service.extract_document`.
 
     Returns the response-shaped dict (pages, text, fields) so the endpoint can
     serve it directly.  Raises the pipeline's AppError after recording ``failed``.
     """
     try:
         result = ocr_service.extract_document(data, document.filename, engine, **options)
-        fields = ocr_service.extract_invoice_fields(result.full_text, pages=result.pages)
+        fields = _extract_fields(document, result, llm)
     except AppError as exc:
         document.status = DocumentStatus.FAILED
         document.error = f"{exc.error_code}: {exc.message}"
@@ -201,7 +245,7 @@ async def process_document(document_id: int, owner_id: int, engine: Any, **optio
         single-process path ignores it, because there is nothing to retry with.
     """
     async with _slots():
-        async with AsyncSessionLocal() as session:
+        async with session_factory() as session:
             document = (
                 await session.execute(select(Document).where(Document.id == document_id))
             ).scalar_one_or_none()
@@ -249,14 +293,14 @@ async def status_of(document_id: int) -> str:
     Used by the worker to report the outcome as the job result, after
     :func:`process_document` has committed and closed its session.
     """
-    async with AsyncSessionLocal() as session:
+    async with session_factory() as session:
         status = (
             await session.execute(select(Document.status).where(Document.id == document_id))
         ).scalar_one_or_none()
     return status.value if status is not None else "missing"
 
 
-async def reset_orphaned_documents(db: AsyncSession) -> int:
+async def reset_orphaned_documents(db: AsyncSession, *, older_than_seconds: int | None = None) -> int:
     """Fails documents left ``pending`` by a process that died mid-run.
 
     Background OCR lives in the worker process, so a restart abandons whatever
@@ -264,12 +308,24 @@ async def reset_orphaned_documents(db: AsyncSession) -> int:
     the UI polls them until the user gives up; marking them failed lets the
     retry button do its job.
 
+    Args:
+        older_than_seconds: Only release documents queued at least this long
+            ago. Required in Redis mode: there the queue outlives the process
+            and arq re-delivers a job whose worker died, so a row that is
+            pending right after a restart is being handled by someone — failing
+            it would break every document in the queue each time an API replica
+            starts.
+
     Returns:
         How many documents were released.
     """
+    condition = Document.status == DocumentStatus.PENDING
+    if older_than_seconds is not None:
+        cutoff = datetime.now(UTC) - timedelta(seconds=older_than_seconds)
+        condition = and_(condition, Document.created_at < cutoff)
     result = await db.execute(
         update(Document)
-        .where(Document.status == DocumentStatus.PENDING)
+        .where(condition)
         .values(
             status=DocumentStatus.FAILED,
             error="Processing was interrupted by a server restart. Retry the document.",
@@ -282,6 +338,26 @@ async def reset_orphaned_documents(db: AsyncSession) -> int:
     return released
 
 
+async def fail_document(document_id: int, owner_id: int, reason: str) -> None:
+    """Records a failure on a document from outside a request.
+
+    The worker resolves its pipeline before ``process_document`` opens a
+    session, so a failure there has no transaction to record itself in. Without
+    this the row stays ``pending`` and the client polls a job nobody owns.
+    """
+    async with session_factory() as session:
+        document = (
+            await session.execute(select(Document).where(Document.id == document_id))
+        ).scalar_one_or_none()
+        if document is None or document.owner_id != owner_id:
+            return
+        document.status = DocumentStatus.FAILED
+        document.error = reason[:2000]
+        document.processed_at = datetime.now(UTC)
+        await session.commit()
+    logger.warning("Document id=%d marked failed: %s", document_id, reason)
+
+
 async def list_documents(db: AsyncSession, owner_id: int) -> list[DocumentSummary]:
     rows = (
         await db.execute(select(Document).where(Document.owner_id == owner_id).order_by(Document.created_at.desc()))
@@ -289,8 +365,18 @@ async def list_documents(db: AsyncSession, owner_id: int) -> list[DocumentSummar
     return [DocumentSummary.model_validate(d) for d in rows]
 
 
+async def get_owned_document(db: AsyncSession, document_id: int, owner_id: int) -> Document:
+    """The ORM row, checked against the workspace. For callers that mutate it."""
+    return await _get_owned(db, document_id, owner_id)
+
+
 async def get_document(db: AsyncSession, document_id: int, owner_id: int) -> DocumentResponse:
-    return DocumentResponse.model_validate(await _get_owned(db, document_id, owner_id))
+    """The stored document, with older extraction results brought up to shape."""
+    document = await _get_owned(db, document_id, owner_id)
+    response = DocumentResponse.model_validate(document)
+    return response.model_copy(
+        update={"extracted_fields": normalise_extracted_fields(response.extracted_fields)}
+    )
 
 
 async def read_file(db: AsyncSession, document_id: int, owner_id: int) -> tuple[Document, bytes]:

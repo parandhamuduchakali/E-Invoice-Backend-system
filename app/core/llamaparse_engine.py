@@ -34,11 +34,18 @@ class ParsedPage:
         page_number: 1-based page index.
         text: Plain text of the page (line-oriented, used for field extraction).
         markdown: Markdown rendering with tables, when the backend provides it.
+        lines: Positioned text lines (:class:`~app.core.ocr_engine.OcrLine`)
+            when the backend returns geometry (Azure Vision does; LlamaParse
+            does not). With them the item table can be reconstructed.
+        width / height: Page size in the same units as the line boxes.
     """
 
     page_number: int
     text: str
     markdown: str | None = None
+    lines: list[Any] | None = None
+    width: int = 0
+    height: int = 0
 
 
 class DocumentParser(Protocol):

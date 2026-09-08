@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+import logging
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+
+from app.services.document_classifier import DocumentKind
+
+logger = logging.getLogger(__name__)
 
 
 class OcrLineResponse(BaseModel):
@@ -201,14 +206,40 @@ class StructuredInvoiceResponse(BaseModel):
         evidence: One entry per field that was filled.
     """
 
-    document: DocumentDetailsResponse
-    supplier: PartyDetailsResponse
-    recipient: PartyDetailsResponse
-    shipping: PartyDetailsResponse
-    dispatch: PartyDetailsResponse
-    totals: TaxTotalsResponse
-    warnings: list[str] = []
-    evidence: list[FieldEvidenceResponse] = []
+    document: DocumentDetailsResponse = Field(default_factory=DocumentDetailsResponse)
+    supplier: PartyDetailsResponse = Field(default_factory=PartyDetailsResponse)
+    recipient: PartyDetailsResponse = Field(default_factory=PartyDetailsResponse)
+    shipping: PartyDetailsResponse = Field(default_factory=PartyDetailsResponse)
+    dispatch: PartyDetailsResponse = Field(default_factory=PartyDetailsResponse)
+    totals: TaxTotalsResponse = Field(default_factory=TaxTotalsResponse)
+    warnings: list[str] = Field(default_factory=list)
+    evidence: list[FieldEvidenceResponse] = Field(default_factory=list)
+
+
+class DocumentClassificationResponse(BaseModel):
+    """What kind of document the scan is, decided before the fields are read.
+
+    Attributes:
+        kind: The recognised kind.
+        label: Human-readable name for it.
+        confidence: 0-1, ordinal rather than calibrated — a clear title match
+            ranks above a body-cue guess, which is what a reviewer needs.
+        invoice_like: Whether an invoice record can be created from this. A
+            purchase order, proforma, challan or receipt is reviewed, not
+            imported.
+        document_type: ``INV`` / ``CRN`` / ``DBN`` when invoice-like, else null.
+        evidence: The cues that fired, most influential first (``title:``,
+            ``body:``, ``mentions:``, ``structure:``).
+        runner_up: The second-placed kind when the call was close.
+    """
+
+    kind: DocumentKind
+    label: str
+    confidence: float
+    invoice_like: bool
+    document_type: Literal["INV", "CRN", "DBN"] | None
+    evidence: list[str] = Field(default_factory=list)
+    runner_up: DocumentKind | None = None
 
 
 class ExtractedInvoiceFieldsResponse(BaseModel):
@@ -239,25 +270,63 @@ class ExtractedInvoiceFieldsResponse(BaseModel):
             plus per-field evidence and cross-field warnings. This is what the
             invoice form should be built from; the flat lists above remain for
             a reviewer scanning for anything the role assignment missed.
+        classification: What kind of document this is. Read it first: the
+            fields above are extracted from anything, and a purchase order
+            produces a perfectly plausible set of them.
+        extraction_method: ``rules`` or ``ai`` — which pipeline produced this.
+        extraction_notes: Messages for the reviewer from the pipeline: values
+            the model proposed that were not on the page, a fallback from AI
+            to rules, printed charges the form cannot hold.
     """
 
-    gstins: list[str]
-    invalid_gstins: list[str]
-    invoice_numbers: list[str]
-    dates: list[str]
-    amounts: list[float]
-    total_amount: float | None
-    hsn_codes: list[str]
-    gst_rates: list[float]
-    irn: str | None
-    place_of_supply: str | None
-    place_of_supply_code: str | None
-    state_codes: list[str]
-    reverse_charge: bool | None
-    currency: str | None
+    gstins: list[str] = Field(default_factory=list)
+    invalid_gstins: list[str] = Field(default_factory=list)
+    invoice_numbers: list[str] = Field(default_factory=list)
+    dates: list[str] = Field(default_factory=list)
+    amounts: list[float] = Field(default_factory=list)
+    total_amount: float | None = None
+    hsn_codes: list[str] = Field(default_factory=list)
+    gst_rates: list[float] = Field(default_factory=list)
+    irn: str | None = None
+    place_of_supply: str | None = None
+    place_of_supply_code: str | None = None
+    state_codes: list[str] = Field(default_factory=list)
+    reverse_charge: bool | None = None
+    currency: str | None = None
     line_items: list[ExtractedLineItemResponse] = Field(default_factory=list)
-    key_values: dict[str, list[str]]
-    structured: StructuredInvoiceResponse
+    key_values: dict[str, list[str]] = Field(default_factory=dict)
+    structured: StructuredInvoiceResponse = Field(default_factory=StructuredInvoiceResponse)
+    # Default for documents stored before classification existed.
+    classification: DocumentClassificationResponse = Field(
+        default_factory=lambda: DocumentClassificationResponse(
+            kind=DocumentKind.OTHER, label="Not classified", confidence=0.0, invoice_like=True, document_type=None,
+            evidence=["scanned before document classification existed; re-run OCR to classify"],
+        )
+    )
+    extraction_method: str = "rules"
+    extraction_notes: list[str] = Field(default_factory=list)
+
+
+def normalise_extracted_fields(stored: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Fills in keys that did not exist when a document was scanned.
+
+    ``documents.extracted_fields`` is a JSON column written by whatever version
+    of the extractor ran at the time, and it is re-served for as long as the
+    document exists. A client told to read ``classification`` first — which is
+    what the field is for — would otherwise break on every row scanned before
+    that existed. Running the stored dict through the response model applies the
+    same defaults a fresh scan gets.
+
+    A row too old or too odd to validate is returned untouched rather than
+    dropped: partial hints still beat none, and the caller can see the shape.
+    """
+    if stored is None:
+        return None
+    try:
+        return ExtractedInvoiceFieldsResponse.model_validate(stored).model_dump()
+    except ValidationError:
+        logger.warning("Stored extracted_fields did not match the current schema; served as stored.")
+        return stored
 
 
 class OcrDocumentResponse(BaseModel):
@@ -288,8 +357,39 @@ class OcrDocumentResponse(BaseModel):
     extracted_fields: ExtractedInvoiceFieldsResponse
 
 
+class PipelineInfoResponse(BaseModel):
+    """One of the two extraction pipelines and whether this server can run it.
+
+    Attributes:
+        name: ``rules`` or ``ai`` — pass it as ``?pipeline=`` on upload or retry.
+        label: Short name for a chooser.
+        available: Whether it can run here right now.
+        reason: Why not, when it cannot.
+        ocr: The OCR backend it uses (``paddleocr``, ``llamaparse``, ``azure-vision``).
+        extractor: ``rules`` or ``azure-openai:<deployment>``.
+        data_leaves_server: The document or its text is sent to a third party.
+        description: One sentence for the chooser.
+    """
+
+    name: str
+    label: str
+    available: bool
+    reason: str
+    ocr: str
+    extractor: str
+    data_leaves_server: bool
+    description: str
+
+
 class OcrStatusResponse(BaseModel):
-    """Whether the OCR stack is installed and how it is configured."""
+    """Whether the OCR stack is installed and how it is configured.
+
+    Attributes:
+        available: The default OCR backend can run.
+        engine: Its OCR engine.
+        default_pipeline: Pipeline used when an upload names none.
+        pipelines: Both pipelines with availability, so a client can offer the choice.
+    """
 
     available: bool
     engine: str
@@ -298,3 +398,5 @@ class OcrStatusResponse(BaseModel):
     dpi: int
     max_file_mb: int
     max_pages: int
+    default_pipeline: str = "rules"
+    pipelines: list[PipelineInfoResponse] = Field(default_factory=list)

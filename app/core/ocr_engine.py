@@ -16,9 +16,12 @@ from __future__ import annotations
 import importlib.util
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Protocol, Union
+
+from fastapi import Request
 
 from app.config import get_settings
 from app.exceptions import ServiceUnavailableError
@@ -285,6 +288,22 @@ def build_engine(settings: Any) -> OcrBackend:
         profile=settings.ocr_model_profile,
         cpu_threads=settings.ocr_cpu_threads,
     )
+
+
+def ocr_engine_factory(request: Request) -> Callable[[], OcrBackend]:
+    """The OCR backend as a *callable*, for endpoints that may not need it.
+
+    ``Depends(get_ocr_engine)`` is resolved before the handler runs, so it
+    builds (and on a server without PaddleOCR, fails on) the local engine even
+    when the request asked for a pipeline that reads pages at Azure. Handing
+    over a callable defers that to whoever actually needs it.
+
+    FastAPI cannot apply a dependency override to a call it never makes, so the
+    override map is consulted here; tests that swap ``get_ocr_engine`` keep
+    working unchanged.
+    """
+    override = request.app.dependency_overrides.get(get_ocr_engine)
+    return override or get_ocr_engine
 
 
 def get_ocr_engine() -> OcrBackend:

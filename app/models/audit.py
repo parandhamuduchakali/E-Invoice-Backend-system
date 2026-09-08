@@ -66,6 +66,8 @@ class AuditAction:
     MFA_ENABLED = "auth.mfa_enabled"
     MFA_DISABLED = "auth.mfa_disabled"
     MFA_FAILED = "auth.mfa_failed"
+    REFRESH_TOKEN_REUSED = "auth.refresh_token_reused"  # nosec B105
+    # A rotated refresh token presented a second time: someone holds a copy.
 
     # ── Users / seller profile ────────────────────────────────────────────
     USER_CREATED = "user.created"

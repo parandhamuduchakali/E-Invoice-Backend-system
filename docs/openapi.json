@@ -843,6 +843,68 @@
         "title": "DispatchDetails",
         "type": "object"
       },
+      "DocumentClassificationResponse": {
+        "description": "What kind of document the scan is, decided before the fields are read.\n\nAttributes:\n    kind: The recognised kind.\n    label: Human-readable name for it.\n    confidence: 0-1, ordinal rather than calibrated \u2014 a clear title match\n        ranks above a body-cue guess, which is what a reviewer needs.\n    invoice_like: Whether an invoice record can be created from this. A\n        purchase order, proforma, challan or receipt is reviewed, not\n        imported.\n    document_type: ``INV`` / ``CRN`` / ``DBN`` when invoice-like, else null.\n    evidence: The cues that fired, most influential first (``title:``,\n        ``body:``, ``mentions:``, ``structure:``).\n    runner_up: The second-placed kind when the call was close.",
+        "properties": {
+          "confidence": {
+            "title": "Confidence",
+            "type": "number"
+          },
+          "document_type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "INV",
+                  "CRN",
+                  "DBN"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Type"
+          },
+          "evidence": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence",
+            "type": "array"
+          },
+          "invoice_like": {
+            "title": "Invoice Like",
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DocumentKind"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "runner_up": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocumentKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "label",
+          "confidence",
+          "invoice_like",
+          "document_type"
+        ],
+        "title": "DocumentClassificationResponse",
+        "type": "object"
+      },
       "DocumentDetailsResponse": {
         "description": "The document's own identity and the transaction it describes.\n\nAttributes:\n    document_type: ``INV`` / ``CRN`` / ``DBN`` where determinable.\n    document_type_label: The words the document used (\"Tax Invoice\").\n    document_number: The supplier's own document number, any format.\n    document_date: Issue date, ``YYYY-MM-DD``.\n    preceding_invoice_number: Original document a credit/debit note amends.\n    preceding_invoice_date: That document's date.\n    irn: 64-hex Invoice Reference Number.\n    ack_no: IRP acknowledgement number.\n    ack_date: IRP acknowledgement timestamp, as printed.\n    supply_type: ``B2B`` / ``B2C`` / ``SEZWP`` / ``EXPWP`` \u2026\n    is_service: Whether the document says the supply is a service.\n    place_of_supply: Place of supply as printed.\n    place_of_supply_code: 2-digit state code for it.\n    reverse_charge: Whether reverse charge applies.\n    currency: Currency code where printed.",
         "properties": {
@@ -1014,6 +1076,23 @@
         },
         "title": "DocumentDetailsResponse",
         "type": "object"
+      },
+      "DocumentKind": {
+        "description": "The kinds an upload is sorted into.",
+        "enum": [
+          "tax_invoice",
+          "credit_note",
+          "debit_note",
+          "bill_of_supply",
+          "proforma_invoice",
+          "purchase_order",
+          "delivery_challan",
+          "receipt",
+          "eway_bill",
+          "other"
+        ],
+        "title": "DocumentKind",
+        "type": "string"
       },
       "DocumentResponse": {
         "description": "Full document including recognised text and extracted GST fields.\n\nAttributes:\n    sha256: Content hash (identifies duplicate uploads).\n    full_text: Recognised text of all pages.\n    extracted_fields: Field hints exactly as ``/ocr/extract`` returns them.\n    duplicate: True when this upload matched an existing stored file and\n        the existing record was returned instead of storing a second copy.",
@@ -1302,7 +1381,7 @@
         "type": "object"
       },
       "ExtractedInvoiceFieldsResponse": {
-        "description": "Best-effort structured values found in the recognised text.\n\nAttributes:\n    gstins: Checksum-valid GSTINs in order of appearance.\n    invalid_gstins: GSTIN-shaped strings that failed the check digit\n        (likely OCR misreads worth reviewing).\n    invoice_numbers: Candidate document numbers found near \"Invoice No\".\n    dates: Dates normalised to ``YYYY-MM-DD``.\n    amounts: Monetary amounts found with a currency marker or total label.\n    total_amount: The value next to the last \"total\" label, if any.\n    hsn_codes: HSN / SAC codes from an \"HSN\" label or the HSN column of the item table.\n    gst_rates: Distinct percentage values seen on the document.\n    irn: 64-hex Invoice Reference Number, re-joined if wrapped across lines.\n    place_of_supply: Raw value after a \"Place of Supply\" label.\n    place_of_supply_code: 2-digit GST state code resolved from that value.\n    state_codes: Valid GST state codes found after \"State Code\" labels.\n    reverse_charge: Yes/No value after a reverse-charge label, if present.\n    currency: Value after a \"Currency\" label (e.g. ``INR``).\n    line_items: Rows of the item table, recovered from the OCR box layout.\n        Empty when the engine returned no box positions (PDF text layer,\n        LlamaParse) or no item table was recognised.\n    key_values: Every ``Label: value`` pair found (label lower-cased);\n        values are lists because labels repeat (bill-to vs ship-to).\n    structured: The same document with every value attributed to its role,\n        plus per-field evidence and cross-field warnings. This is what the\n        invoice form should be built from; the flat lists above remain for\n        a reviewer scanning for anything the role assignment missed.",
+        "description": "Best-effort structured values found in the recognised text.\n\nAttributes:\n    gstins: Checksum-valid GSTINs in order of appearance.\n    invalid_gstins: GSTIN-shaped strings that failed the check digit\n        (likely OCR misreads worth reviewing).\n    invoice_numbers: Candidate document numbers found near \"Invoice No\".\n    dates: Dates normalised to ``YYYY-MM-DD``.\n    amounts: Monetary amounts found with a currency marker or total label.\n    total_amount: The value next to the last \"total\" label, if any.\n    hsn_codes: HSN / SAC codes from an \"HSN\" label or the HSN column of the item table.\n    gst_rates: Distinct percentage values seen on the document.\n    irn: 64-hex Invoice Reference Number, re-joined if wrapped across lines.\n    place_of_supply: Raw value after a \"Place of Supply\" label.\n    place_of_supply_code: 2-digit GST state code resolved from that value.\n    state_codes: Valid GST state codes found after \"State Code\" labels.\n    reverse_charge: Yes/No value after a reverse-charge label, if present.\n    currency: Value after a \"Currency\" label (e.g. ``INR``).\n    line_items: Rows of the item table, recovered from the OCR box layout.\n        Empty when the engine returned no box positions (PDF text layer,\n        LlamaParse) or no item table was recognised.\n    key_values: Every ``Label: value`` pair found (label lower-cased);\n        values are lists because labels repeat (bill-to vs ship-to).\n    structured: The same document with every value attributed to its role,\n        plus per-field evidence and cross-field warnings. This is what the\n        invoice form should be built from; the flat lists above remain for\n        a reviewer scanning for anything the role assignment missed.\n    classification: What kind of document this is. Read it first: the\n        fields above are extracted from anything, and a purchase order\n        produces a perfectly plausible set of them.\n    extraction_method: ``rules`` or ``ai`` \u2014 which pipeline produced this.\n    extraction_notes: Messages for the reviewer from the pipeline: values\n        the model proposed that were not on the page, a fallback from AI\n        to rules, printed charges the form cannot hold.",
         "properties": {
           "amounts": {
             "items": {
@@ -1310,6 +1389,9 @@
             },
             "title": "Amounts",
             "type": "array"
+          },
+          "classification": {
+            "$ref": "#/components/schemas/DocumentClassificationResponse"
           },
           "currency": {
             "anyOf": [
@@ -1327,6 +1409,18 @@
               "type": "string"
             },
             "title": "Dates",
+            "type": "array"
+          },
+          "extraction_method": {
+            "default": "rules",
+            "title": "Extraction Method",
+            "type": "string"
+          },
+          "extraction_notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Extraction Notes",
             "type": "array"
           },
           "gst_rates": {
@@ -1447,24 +1541,6 @@
             "title": "Total Amount"
           }
         },
-        "required": [
-          "gstins",
-          "invalid_gstins",
-          "invoice_numbers",
-          "dates",
-          "amounts",
-          "total_amount",
-          "hsn_codes",
-          "gst_rates",
-          "irn",
-          "place_of_supply",
-          "place_of_supply_code",
-          "state_codes",
-          "reverse_charge",
-          "currency",
-          "key_values",
-          "structured"
-        ],
         "title": "ExtractedInvoiceFieldsResponse",
         "type": "object"
       },
@@ -3063,18 +3139,33 @@
         "type": "object"
       },
       "MfaEnabledResponse": {
-        "description": "Returned once, when the second factor is turned on.\n\nAttributes:\n    recovery_codes: One-time codes for when the device is lost. Stored only\n        as hashes, so this is the only time they can be shown.",
+        "description": "Returned once, when the second factor is turned on.\n\nAttributes:\n    recovery_codes: One-time codes for when the device is lost. Stored only\n        as hashes, so this is the only time they can be shown.\n    access_token: A replacement access token. Turning the second factor on\n        revokes every session opened before it \u2014 otherwise a session someone\n        else already had would keep working without ever meeting the new\n        factor \u2014 so the caller is handed a fresh pair rather than being\n        signed out in the middle of enrolment. The refresh half arrives as\n        the usual cookie. Clients must adopt this token.\n    token_type: Always ``bearer``.\n    expires_in: Access-token lifetime in seconds.",
         "properties": {
+          "access_token": {
+            "title": "Access Token",
+            "type": "string"
+          },
+          "expires_in": {
+            "title": "Expires In",
+            "type": "integer"
+          },
           "recovery_codes": {
             "items": {
               "type": "string"
             },
             "title": "Recovery Codes",
             "type": "array"
+          },
+          "token_type": {
+            "default": "bearer",
+            "title": "Token Type",
+            "type": "string"
           }
         },
         "required": [
-          "recovery_codes"
+          "recovery_codes",
+          "access_token",
+          "expires_in"
         ],
         "title": "MfaEnabledResponse",
         "type": "object"
@@ -3255,11 +3346,16 @@
         "type": "object"
       },
       "OcrStatusResponse": {
-        "description": "Whether the OCR stack is installed and how it is configured.",
+        "description": "Whether the OCR stack is installed and how it is configured.\n\nAttributes:\n    available: The default OCR backend can run.\n    engine: Its OCR engine.\n    default_pipeline: Pipeline used when an upload names none.\n    pipelines: Both pipelines with availability, so a client can offer the choice.",
         "properties": {
           "available": {
             "title": "Available",
             "type": "boolean"
+          },
+          "default_pipeline": {
+            "default": "rules",
+            "title": "Default Pipeline",
+            "type": "string"
           },
           "dpi": {
             "title": "Dpi",
@@ -3280,6 +3376,13 @@
           "max_pages": {
             "title": "Max Pages",
             "type": "integer"
+          },
+          "pipelines": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineInfoResponse"
+            },
+            "title": "Pipelines",
+            "type": "array"
           },
           "profile": {
             "title": "Profile",
@@ -3489,6 +3592,55 @@
         "title": "PasswordChangeRequest",
         "type": "object"
       },
+      "PipelineInfoResponse": {
+        "description": "One of the two extraction pipelines and whether this server can run it.\n\nAttributes:\n    name: ``rules`` or ``ai`` \u2014 pass it as ``?pipeline=`` on upload or retry.\n    label: Short name for a chooser.\n    available: Whether it can run here right now.\n    reason: Why not, when it cannot.\n    ocr: The OCR backend it uses (``paddleocr``, ``llamaparse``, ``azure-vision``).\n    extractor: ``rules`` or ``azure-openai:<deployment>``.\n    data_leaves_server: The document or its text is sent to a third party.\n    description: One sentence for the chooser.",
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "data_leaves_server": {
+            "title": "Data Leaves Server",
+            "type": "boolean"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "extractor": {
+            "title": "Extractor",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "ocr": {
+            "title": "Ocr",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "label",
+          "available",
+          "reason",
+          "ocr",
+          "extractor",
+          "data_leaves_server",
+          "description"
+        ],
+        "title": "PipelineInfoResponse",
+        "type": "object"
+      },
       "RefreshRequest": {
         "description": "Optional payload for POST /api/v1/auth/refresh.\n\nBrowsers send nothing: the refresh token travels in the HttpOnly cookie.\nThe field remains for API clients running with ``REFRESH_TOKEN_IN_BODY``.",
         "properties": {
@@ -3616,7 +3768,6 @@
             "$ref": "#/components/schemas/DocumentDetailsResponse"
           },
           "evidence": {
-            "default": [],
             "items": {
               "$ref": "#/components/schemas/FieldEvidenceResponse"
             },
@@ -3636,7 +3787,6 @@
             "$ref": "#/components/schemas/TaxTotalsResponse"
           },
           "warnings": {
-            "default": [],
             "items": {
               "type": "string"
             },
@@ -3644,14 +3794,6 @@
             "type": "array"
           }
         },
-        "required": [
-          "document",
-          "supplier",
-          "recipient",
-          "shipping",
-          "dispatch",
-          "totals"
-        ],
         "title": "StructuredInvoiceResponse",
         "type": "object"
       },
@@ -4844,9 +4986,36 @@
       "post": {
         "description": "Clear the refresh cookie so the session cannot be renewed.\n\nDeliberately unauthenticated and always ``204``: a client whose access\ntoken has already expired must still be able to drop its cookie, and a\ncaller with no session has nothing to report.  The refresh token is\nrevoked server-side so a copy taken earlier is useless from now on; the\naccess token is stateless and simply falls out of the SPA's memory. To\nrevoke every outstanding token at once, change the password, which bumps\n``token_version``.",
         "operationId": "logout_api_v1_auth_logout_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RefreshRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
         "responses": {
           "204": {
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "End the session and clear the refresh cookie",
@@ -4924,7 +5093,7 @@
     },
     "/api/v1/auth/mfa/enable": {
       "post": {
-        "description": "Confirm the authenticator produces valid codes, then require it at sign-in.\n\nReturns the recovery codes **once**; they are stored only as hashes.\n\nRaises:\n    401 Unauthorised: The code did not verify.\n    422 Unprocessable Entity: No enrolment in progress, or already enabled.",
+        "description": "Confirm the authenticator produces valid codes, then require it at sign-in.\n\nReturns the recovery codes **once**; they are stored only as hashes.\n\nEvery session opened before this call is revoked, since none of them ever\nmet the second factor \u2014 people turn this on precisely when they suspect\nsomeone else is in the account. The caller gets a replacement pair in the\nresponse and the usual refresh cookie, so enrolment does not sign them out.\n\nRaises:\n    401 Unauthorised: The code did not verify.\n    422 Unprocessable Entity: No enrolment in progress, or already enabled.",
         "operationId": "mfa_enable_api_v1_auth_mfa_enable_post",
         "requestBody": {
           "content": {
@@ -5671,6 +5840,28 @@
             }
           },
           {
+            "description": "Extraction pipeline: rules (OCR + rule-based) or ai (Azure Vision + Azure OpenAI). Default from EXTRACTION_PIPELINE; GET /ocr/status lists availability.",
+            "in": "query",
+            "name": "pipeline",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "rules",
+                    "ai"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Extraction pipeline: rules (OCR + rule-based) or ai (Azure Vision + Azure OpenAI). Default from EXTRACTION_PIPELINE; GET /ocr/status lists availability.",
+              "title": "Pipeline"
+            }
+          },
+          {
             "in": "header",
             "name": "X-Workspace-Id",
             "required": false,
@@ -5917,7 +6108,7 @@
     },
     "/api/v1/documents/{document_id}/retry": {
       "post": {
-        "description": "Runs the OCR pipeline again on the stored file (e.g. after a failure or an engine change).\n\nRaises:\n    404 Not Found: Unknown document or missing file.\n    4xx/503: The pipeline's own errors; the document is marked ``failed`` with the reason.",
+        "description": "Queue the stored file to be read again \u2014 after a failure, or with the other pipeline.\n\nAnswers ``202`` and processes in the background, exactly as the upload does.\nRunning it inside the request would hold a connection and a worker thread\nfor the whole parse, and in the deployment that matters the API is not the\nmachine with the OCR models on it. Poll ``GET /documents/{id}``.\n\nRaises:\n    404 Not Found: Unknown document or missing file.\n    400 Bad Request: A pipeline this server cannot run.\n    409 Conflict: Already queued.",
         "operationId": "retry_api_v1_documents__document_id__retry_post",
         "parameters": [
           {
@@ -5927,6 +6118,28 @@
             "schema": {
               "title": "Document Id",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Extraction pipeline: rules or ai. Default from EXTRACTION_PIPELINE.",
+            "in": "query",
+            "name": "pipeline",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "rules",
+                    "ai"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Extraction pipeline: rules or ai. Default from EXTRACTION_PIPELINE.",
+              "title": "Pipeline"
             }
           },
           {
@@ -5948,11 +6161,11 @@
           }
         ],
         "responses": {
-          "200": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OcrDocumentResponse"
+                  "$ref": "#/components/schemas/DocumentResponse"
                 }
               }
             },
@@ -7242,6 +7455,28 @@
               ],
               "description": "PDF render DPI",
               "title": "Dpi"
+            }
+          },
+          {
+            "description": "Extraction pipeline: rules or ai.",
+            "in": "query",
+            "name": "pipeline",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "rules",
+                    "ai"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Extraction pipeline: rules or ai.",
+              "title": "Pipeline"
             }
           },
           {

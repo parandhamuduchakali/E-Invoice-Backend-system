@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,7 @@ from app.exceptions import (
     InvalidTokenError,
     PermissionDeniedError,
 )
+from app.models.audit import AuditAction
 from app.models.revoked_token import RevokedRefreshToken
 from app.models.user import User, UserRole
 from app.schemas.user import MfaChallengeResponse, TokenResponse, UserRegisterRequest, UserResponse
@@ -211,14 +212,14 @@ async def refresh_tokens(db: AsyncSession, refresh_token: str) -> TokenResponse:
     jti = payload.get("jti")
     if not jti:
         raise InvalidTokenError("Refresh token predates token rotation. Please sign in again.")
-    await _spend_refresh_token(db, jti, user.id, payload.get("exp"), reason="rotated")
+    await _spend_refresh_token(db, jti, user, payload.get("exp"), reason="rotated")
 
     logger.info("User id=%d refreshed their session.", user.id)
     return issue_tokens(user)
 
 
 async def _spend_refresh_token(
-    db: AsyncSession, jti: str, user_id: int, exp: int | float | None, *, reason: str
+    db: AsyncSession, jti: str, user: User, exp: int | float | None, *, reason: str
 ) -> None:
     """Marks a refresh token as used. Refuses one that already was.
 
@@ -227,19 +228,60 @@ async def _spend_refresh_token(
     integrity error and is told the token is spent. A savepoint keeps the
     failed insert from poisoning the caller's transaction.
 
+    A token presented a second time after being *rotated* is the classic signal
+    that a copy was taken: the thief and the legitimate device now both hold a
+    descendant of the same token, and refusing only this one exchange leaves the
+    other chain working for the rest of the week. So it is treated as a
+    compromise — every session for the account ends, and the event is recorded.
+
     Raises:
         InvalidTokenError: The token was already spent or revoked.
     """
     expires_at = datetime.fromtimestamp(float(exp), tz=UTC) if exp else datetime.now(UTC)
     try:
         async with db.begin_nested():
-            db.add(RevokedRefreshToken(jti=jti, user_id=user_id, expires_at=expires_at, reason=reason))
+            db.add(RevokedRefreshToken(jti=jti, user_id=user.id, expires_at=expires_at, reason=reason))
             await db.flush()
     except IntegrityError:
-        logger.warning("Refresh token %s presented again after being %s (user id=%d).", jti[:8], reason, user_id)
+        logger.warning("Refresh token %s presented again after being %s (user id=%d).", jti[:8], reason, user.id)
+        if reason == "rotated":
+            await _revoke_every_session(user.id, user.email)
         raise InvalidTokenError(
             "This refresh token has already been used or was revoked. Please sign in again."
         )
+
+
+async def _revoke_every_session(user_id: int, email: str) -> None:
+    """Bumps ``token_version`` in its own session, and records why.
+
+    The request that discovered the reuse is about to fail with a 401, taking
+    its transaction with it — which is exactly where the revocation would be
+    lost. Writing it separately is the same reasoning as
+    :func:`audit_service.record_detached`, and it never raises: a trail that
+    cannot be written must not turn a 401 into a 500.
+    """
+    from app.services import audit_service
+
+    try:
+        async with audit_service.session_factory() as session:
+            await session.execute(
+                update(User)
+                .where(User.id == user_id)
+                .values(token_version=func.coalesce(User.token_version, 0) + 1)
+            )
+            await session.commit()
+    except Exception:  # pragma: no cover - defensive; the 401 still stands
+        logger.exception("Could not revoke sessions for user id=%d after refresh-token reuse.", user_id)
+    await audit_service.record_detached(
+        action=AuditAction.REFRESH_TOKEN_REUSED,
+        entity_type="auth",
+        entity_id=user_id,
+        summary=(
+            "A refresh token was presented again after being rotated; every session for "
+            f"'{email}' was ended."
+        ),
+        actor_email=email,
+    )
 
 
 async def revoke_refresh_token(db: AsyncSession, refresh_token: str) -> User | None:
@@ -257,7 +299,7 @@ async def revoke_refresh_token(db: AsyncSession, refresh_token: str) -> User | N
     if user is None or not jti:
         return user
     try:
-        await _spend_refresh_token(db, jti, user.id, payload.get("exp"), reason="logout")
+        await _spend_refresh_token(db, jti, user, payload.get("exp"), reason="logout")
     except InvalidTokenError:
         pass  # already spent: nothing more to do
     return user
