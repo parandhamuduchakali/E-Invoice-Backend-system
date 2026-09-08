@@ -19,6 +19,7 @@ from app.core import crypto_at_rest, gst
 from app.core.irp import crypto as irp_crypto
 from app.exceptions import BusinessRuleError, NotFoundError
 from app.models.irp_credential import IrpCredential
+from app.models.user import User
 from app.schemas.gst import IrpCredentialsRequest, IrpCredentialsResponse
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,19 @@ async def upsert(
         gstin = gst.validate_gstin(payload.gstin)
     except ValueError as exc:
         raise BusinessRuleError(str(exc)) from exc
+
+    # The portal issues an IRN under the GSTIN that signs in. Storing another
+    # taxpayer's here means every submission comes back 2148 while the status
+    # endpoint still reports the workspace as live — a failure that looks like
+    # the portal's and is not. The workspace id is the owner's user id.
+    owner_gstin = (
+        await db.execute(select(User.gstin).where(User.id == workspace_id))
+    ).scalar_one_or_none()
+    if owner_gstin and gstin != owner_gstin.upper():
+        raise BusinessRuleError(
+            f"These credentials are for GSTIN {gstin}, but this workspace's seller profile is "
+            f"{owner_gstin.upper()}. The portal only issues an IRN under the GSTIN that signs in."
+        )
     try:
         irp_crypto.load_public_key(payload.public_key_pem.encode("utf-8"))
     except ValueError as exc:

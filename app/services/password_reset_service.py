@@ -17,6 +17,7 @@ import hashlib
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,7 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from app.config import get_settings
 from app.core.mailer import Email, send_email
 from app.core.security import hash_password
-from app.exceptions import BadRequestError
+from app.exceptions import BadRequestError, ServiceUnavailableError
 from app.models.password_reset import PasswordResetToken
 from app.models.user import User
 
@@ -41,6 +42,21 @@ def build_reset_link(base_url: str, token: str) -> str:
     return f"{base_url.rstrip('/')}/reset-password?token={token}"
 
 
+def _delivery_is_real(settings: Any) -> None:
+    """Refuses to 'send' a reset outside development with the console backend.
+
+    The console backend writes the whole message — the single-use token
+    included — to the log and delivers nothing. In development that is the
+    point. Anywhere else it is a token in a log file and a user who never got
+    their email, and neither of them is visible until somebody complains.
+    """
+    if settings.environment != "development" and settings.email_backend == "console":
+        raise ServiceUnavailableError(
+            "Password reset is unavailable: EMAIL_BACKEND is 'console', which writes messages to "
+            "the log instead of sending them. Configure SMTP_* and set EMAIL_BACKEND=smtp."
+        )
+
+
 async def request_reset(db: AsyncSession, email: str, base_url: str) -> None:
     """Creates a reset token for ``email`` and emails the link, if the account exists.
 
@@ -51,6 +67,7 @@ async def request_reset(db: AsyncSession, email: str, base_url: str) -> None:
             the request's Origin).
     """
     settings = get_settings()
+    _delivery_is_real(settings)
     user = (await db.execute(select(User).where(User.email == email.strip().lower()))).scalar_one_or_none()
     if user is None or not user.is_active:
         # Same log level and no error so timing/response never reveal the miss.

@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -283,6 +283,9 @@ _HASHED_FIELDS = (
     "entity_type", "entity_id", "summary", "changes", "request_id", "ip_address", "user_agent",
 )
 _CHAIN_RETRIES = 5
+#: Fixed, so every API instance takes the same lock.
+_CHAIN_LOCK_KEY = 0x41554449  # 'AUDI'
+
 
 
 def compute_row_hash(row: AuditEvent) -> str:
@@ -322,6 +325,12 @@ async def _append(db: AsyncSession, row: AuditEvent) -> None:
     the same transaction.
     """
     for attempt in range(1, _CHAIN_RETRIES + 1):
+        # PostgreSQL: hold a lock over the read-then-insert for the rest of this
+        # transaction. Without it every concurrent audited write races on the
+        # prev_hash unique index, and each loser pays a full round trip to try
+        # again; with it they queue for a moment instead.
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _CHAIN_LOCK_KEY})
         row.prev_hash = await _latest_hash(db)
         row.row_hash = compute_row_hash(row)
         try:

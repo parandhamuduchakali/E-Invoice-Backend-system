@@ -30,6 +30,22 @@ SELLER_PROFILE = {
 
 VALID_IRN = "a" * 64
 
+def irn_for(invoice: dict, seller_gstin: str) -> str:
+    """The IRN the portal would issue for this document.
+
+    An IRN is a SHA-256 over the seller GSTIN, financial year, document type and
+    document number, so the API can check a manually entered one rather than
+    trust it. Tests therefore have to supply the real value, exactly as a user
+    copying it from the portal would.
+    """
+    return gst.compute_irn(
+        seller_gstin,
+        gst.financial_year(invoice["issue_date"]),
+        invoice.get("document_type", "INV"),
+        invoice["invoice_number"],
+    )
+
+
 
 def buyer_payload(gstin: str | None, state_code: str, **overrides: object) -> dict[str, object]:
     """Builds a GST-complete client payload."""
@@ -397,11 +413,12 @@ async def test_record_irn_and_lock(client: AsyncClient, auth_headers: dict[str, 
     created = await client.post(INVOICES_URL, json=invoice_payload(buyer), headers=auth_headers)
     invoice_id = created.json()["id"]
 
-    irn_payload = {"irn": VALID_IRN, "ack_no": "112010036563322", "ack_date": "2026-01-15 10:30:00"}
+    issued_irn = irn_for(created.json(), SELLER_GSTIN)
+    irn_payload = {"irn": issued_irn, "ack_no": "112010036563322", "ack_date": "2026-01-15 10:30:00"}
     recorded = await client.post(f"{INVOICES_URL}{invoice_id}/irn", json=irn_payload, headers=auth_headers)
     assert recorded.status_code == 200, recorded.text
     body = recorded.json()
-    assert body["irn"] == VALID_IRN
+    assert body["irn"] == issued_irn
     assert body["ack_no"] == "112010036563322"
     assert body["status"] == "sent"
 
@@ -416,12 +433,15 @@ async def test_record_irn_and_lock(client: AsyncClient, auth_headers: dict[str, 
     again = await client.post(f"{INVOICES_URL}{invoice_id}/irn", json=irn_payload, headers=auth_headers)
     assert again.status_code == 422
 
-    # Same IRN on a second invoice conflicts.
+    # An IRN belongs to one document. Presenting this one against a different
+    # invoice is refused on its derivation, before the uniqueness constraint is
+    # ever reached — the reviewer is told *why* it is the wrong IRN.
     second = await client.post(INVOICES_URL, json=invoice_payload(buyer), headers=auth_headers)
     dup = await client.post(
         f"{INVOICES_URL}{second.json()['id']}/irn", json=irn_payload, headers=auth_headers
     )
-    assert dup.status_code == 409
+    assert dup.status_code == 422
+    assert "does not belong to invoice" in dup.json()["detail"]
 
 
 async def test_record_irn_rejects_unready_invoice_and_bad_irn(

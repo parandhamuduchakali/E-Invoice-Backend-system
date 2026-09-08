@@ -89,7 +89,13 @@ def confirm_enrolment(user: User, code: str) -> list[str]:
     codes = totp.new_recovery_codes()
     user.mfa_recovery_hashes = [totp.hash_recovery_code(c) for c in codes]
     user.mfa_enabled = True
-    logger.info("User id=%d enabled two-factor authentication.", user.id)
+    # People turn this on *because* they think someone else is in the account.
+    # Tokens are stateless, so sessions opened before now would otherwise keep
+    # minting access tokens for a week without ever meeting the new factor.
+    # The caller is handed a fresh pair by the endpoint, so only other sessions
+    # are affected.
+    user.token_version = (user.token_version or 0) + 1
+    logger.info("User id=%d enabled two-factor authentication; earlier sessions revoked.", user.id)
     return codes
 
 

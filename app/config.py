@@ -63,6 +63,18 @@ class Settings(BaseSettings):
         llama_cloud_api_key: API key for the LlamaParse backend.
         llamaparse_tier: LlamaParse parsing tier (cost vs quality).
         llamaparse_timeout_seconds: Max wait for a remote parse job.
+        extraction_pipeline: Default pipeline for uploads: ``rules`` (OCR +
+            rule-based extraction) or ``ai`` (Azure Vision + Azure OpenAI).
+            Clients may choose per upload.
+        azure_vision_endpoint / azure_vision_key: Azure AI Vision resource for
+            the ``ai`` pipeline's OCR. Optional: without them the ``ai``
+            pipeline reads pages with the configured OCR backend.
+        azure_openai_endpoint / azure_openai_api_key / azure_openai_deployment /
+            azure_openai_api_version: The chat deployment that fills the
+            invoice schema. Required for the ``ai`` pipeline.
+        azure_timeout_seconds: Per-call timeout for Azure OpenAI.
+        azure_vision_timeout_seconds: Budget for the whole Vision submit-and-poll
+            exchange, which is a job rather than a request.
         ocr_lang: PaddleOCR language model (``en``, ``hi``, ``ch`` …).
         ocr_dpi: Render resolution when rasterising PDF pages.
         ocr_max_file_mb: Maximum upload size accepted by the OCR endpoint.
@@ -239,6 +251,25 @@ class Settings(BaseSettings):
     llamaparse_tier: Literal["fast", "cost_effective", "agentic", "agentic_plus"] = "cost_effective"
     llamaparse_timeout_seconds: int = 180
 
+    # ── Extraction pipelines ───────────────────────────────────────────────
+    # "rules": OCR backend above + rule-based extraction (default, free, local).
+    # "ai":    Azure AI Vision OCR (optional) + Azure OpenAI structured extraction;
+    #          billed per page, document text is sent to Azure. The client picks
+    #          per upload; this is only the default.
+    extraction_pipeline: Literal["rules", "ai"] = "rules"
+    azure_vision_endpoint: str = ""
+    azure_vision_key: str = ""
+    azure_openai_endpoint: str = ""
+    azure_openai_api_key: str = ""
+    azure_openai_deployment: str = "gpt-4.1"
+    # The GA version gpt-4.1 deployments are documented against; the earlier
+    # previews are being retired.
+    azure_openai_api_version: str = "2024-10-21"
+    azure_timeout_seconds: int = 90
+    # Reading a long scan is slower than answering about it: Read is an
+    # asynchronous job and a 15-page PDF routinely takes minutes.
+    azure_vision_timeout_seconds: int = 240
+
     # ── OCR (PDF → OpenCV → PaddleOCR) ─────────────────────────────────────
     ocr_lang: str = "en"
     ocr_dpi: int = 200
@@ -322,6 +353,40 @@ class Settings(BaseSettings):
         return self.environment != "development" or self.refresh_cookie_samesite == "none"
 
     @model_validator(mode="after")
+    def reject_placeholder_secrets(self) -> Settings:
+        """Refuses a key that is obviously the example file's, not a real one.
+
+        The length check alone lets ``change-me-generate-a-real-secret-key...``
+        through, and it is in the public repository — it would sign every JWT,
+        MFA challenge and at-rest ciphertext in the deployment.
+        """
+        if self.environment == "development":
+            return self
+        lowered = self.secret_key.lower()
+        if any(marker in lowered for marker in ("change-me", "changeme", "replace-me", "replaceme", "your-secret")):
+            raise ValueError(
+                "SECRET_KEY still looks like the placeholder from .env.example. Generate one with "
+                "`python -c \"import secrets; print(secrets.token_urlsafe(64))\"`."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def require_azure_for_the_ai_default(self) -> Settings:
+        """Refuses ``EXTRACTION_PIPELINE=ai`` without an Azure OpenAI deployment to call.
+
+        The AI pipeline can still be *offered* without being the default; this
+        only stops a deployment whose every upload would fail at once.
+        """
+        if self.extraction_pipeline == "ai" and not (
+            self.azure_openai_endpoint and self.azure_openai_api_key and self.azure_openai_deployment
+        ):
+            raise ValueError(
+                "EXTRACTION_PIPELINE=ai needs AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY and "
+                "AZURE_OPENAI_DEPLOYMENT; set them or use EXTRACTION_PIPELINE=rules."
+            )
+        return self
+
+    @model_validator(mode="after")
     def require_irp_credentials_for_the_live_backend(self) -> Settings:
         """Refuses to start with ``IRP_BACKEND=nic`` and nothing to log in with.
 
@@ -348,6 +413,29 @@ class Settings(BaseSettings):
                 "IRP_BACKEND=nic requires " + ", ".join(missing) + ". "
                 "Use IRP_BACKEND=mock to run without a portal account."
             )
+        return self
+
+    @model_validator(mode="after")
+    def refuse_unusable_production_settings(self) -> Settings:
+        """Catches CORS settings that are syntactically fine and match nothing.
+
+        ``ALLOWED_ORIGINS`` is a comma-separated list of exact origins. A ``*``
+        in it looks like a wildcard and is not one — Starlette only wildcards on
+        the bare string, and credentialed requests forbid that anyway — so the
+        browser gets no ``Access-Control-Allow-Origin`` and every call fails
+        with a CORS error that names nothing.
+        """
+        if self.environment != "production":
+            return self
+        problems: list[str] = []
+        for origin in self.origins_list:
+            if origin == "*" or origin.startswith("["):
+                problems.append(
+                    f"ALLOWED_ORIGINS contains {origin!r}. This is a comma-separated list of exact "
+                    "origins; a wildcard cannot be used with credentialed requests."
+                )
+        if problems:
+            raise ValueError(" ".join(problems))
         return self
 
     @model_validator(mode="after")

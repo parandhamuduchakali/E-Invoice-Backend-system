@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from httpx import AsyncClient
 
+from app.core import gst
 from tests.conftest import register_and_login
 
 USERS_URL = "/api/v1/users/"
@@ -137,7 +138,19 @@ async def test_engineer_works_in_manager_workspace_without_destructive_rights(cl
     # … but not delete, record IRN, or change the seller profile.
     assert (await client.delete(f"{INVOICES_URL}{iid}", headers=eng)).status_code == 403
     assert (await client.delete(f"{CLIENTS_URL}{cid}", headers=eng)).status_code == 403
-    irn = {"irn": "a" * 64, "ack_no": "1", "ack_date": "2026-01-15"}
+    # An IRN is derived from the document, so the API checks it rather than
+    # trusting it; this test is about who may record one, not about the value.
+    issued = (await client.get(f"{INVOICES_URL}{iid}", headers=manager)).json()
+    irn = {
+        "irn": gst.compute_irn(
+            SELLER_PROFILE["gstin"],
+            gst.financial_year(issued["issue_date"]),
+            issued.get("document_type", "INV"),
+            issued["invoice_number"],
+        ),
+        "ack_no": "1",
+        "ack_date": "2026-01-15",
+    }
     assert (await client.post(f"{INVOICES_URL}{iid}/irn", json=irn, headers=eng)).status_code == 403
     assert (await client.patch(PROFILE_URL, json={"gstin": "07AAGFF2194N1Z1"}, headers=eng)).status_code == 403
     # Name changes are fine for everyone.

@@ -2,9 +2,9 @@
 
 # Code reference
 
-Every module, class and function in `app/`, as of 2026-09-07. Signatures and docstrings are read from the source, so this file is only ever as accurate as the code it was generated from — regenerate it rather than editing it.
+Every module, class and function in `app/`, as of 2026-09-08. Signatures and docstrings are read from the source, so this file is only ever as accurate as the code it was generated from — regenerate it rather than editing it.
 
-78 modules.
+83 modules.
 
 ## Modules
 
@@ -25,6 +25,7 @@ Every module, class and function in `app/`, as of 2026-09-07. Signatures and doc
 - [`app.config`](#appconfig) — Application configuration loaded from environment variables.
 - [`app.core`](#appcore) — Core security and dependency utilities.
 - [`app.core.auth_cookies`](#appcoreauth_cookies) — Delivery of refresh tokens to browsers as an HttpOnly cookie.
+- [`app.core.azure_vision_engine`](#appcoreazure_vision_engine) — Azure AI Vision's Read API as an OCR backend.
 - [`app.core.crypto_at_rest`](#appcorecrypto_at_rest) — Symmetric encryption for secrets that have to live in the database.
 - [`app.core.dependencies`](#appcoredependencies) — Reusable FastAPI dependency functions.
 - [`app.core.gst`](#appcoregst) — GST (India) reference data and field validators for e-invoicing.
@@ -34,11 +35,13 @@ Every module, class and function in `app/`, as of 2026-09-07. Signatures and doc
 - [`app.core.irp.mock`](#appcoreirpmock) — An in-process stand-in for the Invoice Registration Portal.
 - [`app.core.irp.nic`](#appcoreirpnic) — Client for the NIC e-invoice API (and GSPs that proxy it unchanged).
 - [`app.core.llamaparse_engine`](#appcorellamaparse_engine) — LlamaParse (LlamaIndex Cloud) document parser — an alternative OCR backend.
+- [`app.core.llm_extractor`](#appcorellm_extractor) — Structured invoice extraction with an Azure OpenAI chat model.
 - [`app.core.mailer`](#appcoremailer) — Outbound email with two backends.
 - [`app.core.metrics`](#appcoremetrics) — Prometheus metrics.
 - [`app.core.ocr_engine`](#appcoreocr_engine) — OCR engine abstraction with a PaddleOCR implementation.
 - [`app.core.passwords`](#appcorepasswords) — The password policy, in one place.
 - [`app.core.permissions`](#appcorepermissions) — Role-based access control: roles, permissions and the matrix between them.
+- [`app.core.pipelines`](#appcorepipelines) — The two extraction pipelines, and choosing between them.
 - [`app.core.queue`](#appcorequeue) — Where OCR jobs go.
 - [`app.core.rate_limit`](#appcorerate_limit) — In-process sliding-window rate limiter (used to throttle login attempts).
 - [`app.core.request_context`](#appcorerequest_context) — Per-request context that is awkward to thread through call signatures.
@@ -75,12 +78,14 @@ Every module, class and function in `app/`, as of 2026-09-07. Signatures and doc
 - [`app.services.audit_service`](#appservicesaudit_service) — Writing and reading the append-only audit trail.
 - [`app.services.auth_service`](#appservicesauth_service) — Authentication service — registration, login, and token issuance.
 - [`app.services.client_service`](#appservicesclient_service) — Client management service — CRUD operations for billing contacts.
+- [`app.services.document_classifier`](#appservicesdocument_classifier) — What kind of document is this?
 - [`app.services.document_service`](#appservicesdocument_service) — Stored source documents: save uploads, run/retry OCR, link to invoices.
 - [`app.services.einvoice_service`](#appserviceseinvoice_service) — GST e-invoice (INV-01) payload generation and readiness validation.
 - [`app.services.invoice_fields`](#appservicesinvoice_fields) — Role-assigned extraction of the GST e-invoice field set.
 - [`app.services.invoice_service`](#appservicesinvoice_service) — Invoice management service — CRUD operations and GST tax calculations.
 - [`app.services.irp_credential_service`](#appservicesirp_credential_service) — A workspace's own Invoice Registration Portal credentials.
 - [`app.services.irp_service`](#appservicesirp_service) — Submitting invoices to the IRP and cancelling what was registered.
+- [`app.services.llm_fields`](#appservicesllm_fields) — From the model's JSON to the same :class:`ExtractedInvoiceFields` the rules produce.
 - [`app.services.mfa_service`](#appservicesmfa_service) — Enrolling, verifying and disabling the second sign-in factor.
 - [`app.services.ocr_service`](#appservicesocr_service) — Document OCR pipeline: PDF → images (PyMuPDF) → clean-up (OpenCV) → text (PaddleOCR).
 - [`app.services.password_reset_service`](#appservicespassword_reset_service) — Forgot-password flow: issue a single-use reset token by email, then redeem it.
@@ -277,7 +282,7 @@ Generate a seed and return it for the user's authenticator app.
 
 `@router.post('/mfa/enable', response_model=MfaEnabledResponse, summary='Turn the second factor on')`  
 ```python
-async def mfa_enable(payload: MfaCodeRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> MfaEnabledResponse
+async def mfa_enable(payload: MfaCodeRequest, response: Response, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> MfaEnabledResponse
 ```
 
 Confirm the authenticator produces valid codes, then require it at sign-in.
@@ -316,7 +321,7 @@ Exchange a valid refresh token for a new access + refresh token pair.
 
 `@router.post('/logout', status_code=status.HTTP_204_NO_CONTENT, response_model=None, response_class=Response, summary='End the session and clear the refresh cookie')`  
 ```python
-async def logout(request: Request, db: AsyncSession = Depends(get_db)) -> Response
+async def logout(request: Request, payload: RefreshRequest | None = None, db: AsyncSession = Depends(get_db)) -> Response
 ```
 
 Clear the refresh cookie so the session cannot be renewed.
@@ -480,7 +485,7 @@ Builds the OCR response shape (shared with ``/ocr/extract``).
 
 `@router.post('/', response_model=DocumentResponse, status_code=status.HTTP_202_ACCEPTED, summary='Upload a document and process it in the background')`  
 ```python
-async def upload_document(background: BackgroundTasks, file: UploadFile = File(..., description='PDF, PNG, JPEG, TIFF, BMP or WebP'), preprocess: bool = Query(default=True, description='Apply OpenCV clean-up before OCR'), deskew: bool = Query(default=True, description='Correct small page rotations'), denoise: bool = Query(default=False, description='Median blur (helps noisy scans)'), binarize: bool = Query(default=False, description='Adaptive threshold (helps noisy scans)'), use_text_layer: bool = Query(default=False, description='For PDFs with selectable text, use it'), dpi: int | None = Query(default=None, ge=72, le=600, description='PDF render DPI'), current_user: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), engine: OcrBackend = Depends(get_ocr_engine), db: AsyncSession = Depends(get_db)) -> DocumentResponse
+async def upload_document(background: BackgroundTasks, file: UploadFile = File(..., description='PDF, PNG, JPEG, TIFF, BMP or WebP'), preprocess: bool = Query(default=True, description='Apply OpenCV clean-up before OCR'), deskew: bool = Query(default=True, description='Correct small page rotations'), denoise: bool = Query(default=False, description='Median blur (helps noisy scans)'), binarize: bool = Query(default=False, description='Adaptive threshold (helps noisy scans)'), use_text_layer: bool = Query(default=False, description='For PDFs with selectable text, use it'), dpi: int | None = Query(default=None, ge=72, le=600, description='PDF render DPI'), pipeline: PipelineName | None = Query(default=None, description='Extraction pipeline: rules (OCR + rule-based) or ai (Azure Vision + Azure OpenAI). Default from EXTRACTION_PIPELINE; GET /ocr/status lists availability.'), current_user: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), engine: Callable[[], OcrBackend] = Depends(ocr_engine_factory), db: AsyncSession = Depends(get_db)) -> DocumentResponse
 ```
 
 Stores the upload, answers ``202`` at once, and runs OCR afterwards.
@@ -518,16 +523,17 @@ Streams the stored upload back as a download.
 
 ### `retry`
 
-`@router.post('/{document_id}/retry', response_model=OcrDocumentResponse, summary='Re-run OCR on a stored document')`  
+`@router.post('/{document_id}/retry', response_model=DocumentResponse, status_code=status.HTTP_202_ACCEPTED, summary='Re-run OCR on a stored document')`  
 ```python
-async def retry(document_id: int, current_user: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), engine: OcrBackend = Depends(get_ocr_engine), db: AsyncSession = Depends(get_db)) -> OcrDocumentResponse
+async def retry(document_id: int, background: BackgroundTasks, pipeline: PipelineName | None = Query(default=None, description='Extraction pipeline: rules or ai. Default from EXTRACTION_PIPELINE.'), current_user: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), engine: Callable[[], OcrBackend] = Depends(ocr_engine_factory), db: AsyncSession = Depends(get_db)) -> DocumentResponse
 ```
 
-Runs the OCR pipeline again on the stored file (e.g. after a failure or an engine change).
+Queue the stored file to be read again — after a failure, or with the other pipeline.
 
 **Raises:**
 - 404 Not Found: Unknown document or missing file.
-- 4xx/503: The pipeline's own errors; the document is marked ``failed`` with the reason.
+- 400 Bad Request: A pipeline this server cannot run.
+- 409 Conflict: Already queued.
 
 ### `delete_document`
 
@@ -537,6 +543,8 @@ async def delete_document(document_id: int, current_user: User = Depends(require
 ```
 
 Removes the stored file and its record. Documents linked to an invoice are protected (409).
+
+**Module-private helpers:** `_job_options`, `_as_response`, `_dispatch`
 
 ---
 
@@ -843,7 +851,7 @@ Report whether the configured OCR backend can run, and its settings.
 
 `@router.post('/extract', response_model=OcrDocumentResponse, summary='Upload a document and extract text')`  
 ```python
-async def extract_text(file: UploadFile = File(..., description='PDF, PNG, JPEG, TIFF, BMP or WebP'), preprocess: bool = Query(default=True, description='Apply OpenCV clean-up before OCR'), deskew: bool = Query(default=True, description='Correct small page rotations'), denoise: bool = Query(default=False, description='Median blur (helps noisy scans, hurts clean renders)'), binarize: bool = Query(default=False, description='Adaptive threshold (helps noisy scans)'), use_text_layer: bool = Query(default=False, description='For PDFs with selectable text, use it instead of OCR'), dpi: int | None = Query(default=None, ge=72, le=600, description='PDF render DPI'), current_user: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), engine: OcrBackend = Depends(get_ocr_engine), db: AsyncSession = Depends(get_db)) -> OcrDocumentResponse
+async def extract_text(file: UploadFile = File(..., description='PDF, PNG, JPEG, TIFF, BMP or WebP'), preprocess: bool = Query(default=True, description='Apply OpenCV clean-up before OCR'), deskew: bool = Query(default=True, description='Correct small page rotations'), denoise: bool = Query(default=False, description='Median blur (helps noisy scans, hurts clean renders)'), binarize: bool = Query(default=False, description='Adaptive threshold (helps noisy scans)'), use_text_layer: bool = Query(default=False, description='For PDFs with selectable text, use it instead of OCR'), dpi: int | None = Query(default=None, ge=72, le=600, description='PDF render DPI'), pipeline: PipelineName | None = Query(default=None, description='Extraction pipeline: rules or ai.'), current_user: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), engine: Callable[[], OcrBackend] = Depends(ocr_engine_factory), db: AsyncSession = Depends(get_db)) -> OcrDocumentResponse
 ```
 
 Store the upload, run the PDF → image → text pipeline, and return the result.
@@ -1031,6 +1039,18 @@ Central configuration object for the E-Invoice backend.
 - llama_cloud_api_key: API key for the LlamaParse backend.
 - llamaparse_tier: LlamaParse parsing tier (cost vs quality).
 - llamaparse_timeout_seconds: Max wait for a remote parse job.
+- extraction_pipeline: Default pipeline for uploads: ``rules`` (OCR +
+- rule-based extraction) or ``ai`` (Azure Vision + Azure OpenAI).
+- Clients may choose per upload.
+- azure_vision_endpoint / azure_vision_key: Azure AI Vision resource for
+- the ``ai`` pipeline's OCR. Optional: without them the ``ai``
+- pipeline reads pages with the configured OCR backend.
+- azure_openai_endpoint / azure_openai_api_key / azure_openai_deployment /
+- azure_openai_api_version: The chat deployment that fills the
+- invoice schema. Required for the ``ai`` pipeline.
+- azure_timeout_seconds: Per-call timeout for Azure OpenAI.
+- azure_vision_timeout_seconds: Budget for the whole Vision submit-and-poll
+- exchange, which is a job rather than a request.
 - ocr_lang: PaddleOCR language model (``en``, ``hi``, ``ch`` …).
 - ocr_dpi: Render resolution when rasterising PDF pages.
 - ocr_max_file_mb: Maximum upload size accepted by the OCR endpoint.
@@ -1106,6 +1126,15 @@ ocr_backend: Literal['paddle', 'llamaparse']
 llama_cloud_api_key: str
 llamaparse_tier: Literal['fast', 'cost_effective', 'agentic', 'agentic_plus']
 llamaparse_timeout_seconds: int
+extraction_pipeline: Literal['rules', 'ai']
+azure_vision_endpoint: str
+azure_vision_key: str
+azure_openai_endpoint: str
+azure_openai_api_key: str
+azure_openai_deployment: str
+azure_openai_api_version: str
+azure_timeout_seconds: int
+azure_vision_timeout_seconds: int
 ocr_lang: str
 ocr_dpi: int
 ocr_max_file_mb: int
@@ -1184,6 +1213,24 @@ def refresh_cookie_is_secure(self) -> bool
 
 Whether the refresh cookie carries ``Secure``.
 
+#### `reject_placeholder_secrets`
+
+`@model_validator(mode='after')`  
+```python
+def reject_placeholder_secrets(self) -> Settings
+```
+
+Refuses a key that is obviously the example file's, not a real one.
+
+#### `require_azure_for_the_ai_default`
+
+`@model_validator(mode='after')`  
+```python
+def require_azure_for_the_ai_default(self) -> Settings
+```
+
+Refuses ``EXTRACTION_PIPELINE=ai`` without an Azure OpenAI deployment to call.
+
 #### `require_irp_credentials_for_the_live_backend`
 
 `@model_validator(mode='after')`  
@@ -1192,6 +1239,15 @@ def require_irp_credentials_for_the_live_backend(self) -> Settings
 ```
 
 Refuses to start with ``IRP_BACKEND=nic`` and nothing to log in with.
+
+#### `refuse_unusable_production_settings`
+
+`@model_validator(mode='after')`  
+```python
+def refuse_unusable_production_settings(self) -> Settings
+```
+
+Catches CORS settings that are syntactically fine and match nothing.
 
 #### `refuse_unsafe_production_defaults`
 
@@ -1312,6 +1368,63 @@ The refresh token the caller presented.
 - InvalidTokenError: When neither source carried one.  Reported as a 401
 - rather than a 422 because "your session is over, sign in again" is
 - what actually happened.
+
+---
+
+## app.core.azure_vision_engine
+
+*Source: `app/core/azure_vision_engine.py`*
+
+Azure AI Vision's Read API as an OCR backend.
+
+The second of the two extraction pipelines starts here: the document goes to
+Azure as-is (PDF or image), Azure returns every text line with its bounding
+box and per-word confidence, and from there the result looks exactly like a
+PaddleOCR page — so the table reconstruction and the role-assigned extractor
+work on it unchanged, and the LLM extractor gets clean, ordered text.
+
+This is the Read 3.2 endpoint: asynchronous (submit, then poll), handles
+multi-page PDFs natively, and returns geometry. Nothing is installed for it;
+``httpx`` is already a dependency. Documents leave the server when this
+backend is used — the status endpoint says so, and the UI repeats it.
+
+### `class AzureVisionEngine`
+
+Whole-document OCR through Azure AI Vision Read.
+
+#### `_client`
+
+```python
+def _client(self) -> httpx.Client
+```
+
+#### `parse_document`
+
+```python
+def parse_document(self, data: bytes, filename: str, max_pages: int = 0) -> list[ParsedPage]
+```
+
+Submits the document and waits for the read result.
+
+**Raises:**
+- BadRequestError: Azure could not read this file (unsupported, corrupt,
+- too many pages for the tier).
+- ServiceUnavailableError: Credentials refused, service down, or the
+- job did not finish inside the timeout.
+
+#### `_submit`
+
+```python
+def _submit(self, client: httpx.Client, data: bytes, content_type: str, filename: str, max_pages: int = 0) -> str
+```
+
+#### `_poll`
+
+```python
+def _poll(self, client: httpx.Client, operation: str, deadline: float, filename: str) -> dict[str, Any]
+```
+
+**Module-private helpers:** `_translate`, `_error_message`, `_page_from`, `_box`
 
 ---
 
@@ -2108,11 +2221,18 @@ One page as returned by a document parser.
 - page_number: 1-based page index.
 - text: Plain text of the page (line-oriented, used for field extraction).
 - markdown: Markdown rendering with tables, when the backend provides it.
+- lines: Positioned text lines (:class:`~app.core.ocr_engine.OcrLine`)
+- when the backend returns geometry (Azure Vision does; LlamaParse
+- does not). With them the item table can be reconstructed.
+- width / height: Page size in the same units as the line boxes.
 
 ```python
 page_number: int
 text: str
 markdown: str | None
+lines: list[Any] | None
+width: int
+height: int
 ```
 
 ### `class DocumentParser`(Protocol)
@@ -2184,6 +2304,89 @@ Parses a PDF or image with LlamaParse.
 - ServiceUnavailableError: When the service cannot be reached.
 
 **Module-private helpers:** `_get`, `_markdown_to_text`
+
+---
+
+## app.core.llm_extractor
+
+*Source: `app/core/llm_extractor.py`*
+
+Structured invoice extraction with an Azure OpenAI chat model.
+
+The AI pipeline's second stage. It is given the OCR text of a document and
+asked for one JSON object in a fixed shape — header, supplier, buyer, line
+items, totals — and nothing else. The prompt is written for how invoices
+actually go wrong: it forbids arithmetic, forbids guessing, asks for values
+*as printed*, and makes the model say which party is which.
+
+What comes back is not trusted on its own. :mod:`app.services.llm_fields`
+grounds every identifier in the OCR text, re-checks GSTIN check digits, runs
+the same cross-field validation as the rule-based extractor, and records
+where each value came from. This module only talks to the model.
+
+### `class LlmExtractionError`(AppError)
+
+The model answered, but not with usable JSON (or refused).
+
+### `class LlmResult`
+
+The model's answer plus what it cost.
+
+**Attributes:**
+- payload: The parsed JSON object.
+- model: Model name the service reported.
+- prompt_tokens: Tokens in.
+- completion_tokens: Tokens out.
+- raw: The content string before parsing, for the audit trail.
+
+```python
+payload: dict[str, Any]
+model: str
+prompt_tokens: int
+completion_tokens: int
+raw: str
+```
+
+### `build_user_message`
+
+```python
+def build_user_message(text: str, filename: str = '') -> str
+```
+
+The OCR text, framed so the model treats it as data, not instructions.
+
+### `class AzureOpenAIExtractor`
+
+Chat-completions client for one Azure OpenAI deployment.
+
+#### `deployment`
+
+`@property`  
+```python
+def deployment(self) -> str
+```
+
+#### `extract`
+
+```python
+def extract(self, text: str, *, filename: str = '') -> LlmResult
+```
+
+Asks the model for the structured JSON.
+
+**Raises:**
+- LlmExtractionError: The answer was not a JSON object, or the request
+- was refused for content.
+- ServiceUnavailableError: Credentials refused, deployment missing, the
+- service unreachable or still rate limiting after retries.
+
+#### `_post`
+
+```python
+def _post(self, body: dict[str, Any]) -> dict[str, Any]
+```
+
+**Module-private helpers:** `_retry_after`, `_translate`, `_parse`
 
 ---
 
@@ -2396,6 +2599,14 @@ Constructs the backend selected by ``settings.ocr_backend`` (no caching).
 - ServiceUnavailableError: When the backend's dependencies or credentials
 - are missing.
 
+### `ocr_engine_factory`
+
+```python
+def ocr_engine_factory(request: Request) -> Callable[[], OcrBackend]
+```
+
+The OCR backend as a *callable*, for endpoints that may not need it.
+
 ### `get_ocr_engine`
 
 ```python
@@ -2523,6 +2734,143 @@ def require(*permissions: Permission) -> Callable[..., User]
 ```
 
 FastAPI dependency: the current user must hold every listed permission.
+
+---
+
+## app.core.pipelines
+
+*Source: `app/core/pipelines.py`*
+
+The two extraction pipelines, and choosing between them.
+
+``rules``
+    The configured OCR backend (PaddleOCR on this server, or LlamaParse) and
+    the rule-based extractor: label vocabularies, layout, the table grid and
+    the role assignment in :mod:`app.services.invoice_fields`. Free, local,
+    deterministic, and every value carries the label that identified it.
+
+``ai``
+    Azure AI Vision reads the document (or, when Vision is not configured,
+    the same OCR backend as above), and an Azure OpenAI chat model turns the
+    text into the structured JSON. Stronger on layouts the rules have never
+    seen; costs money per page; the document's text leaves the server. Every
+    identifier the model returns is checked against the OCR text before it is
+    believed (:mod:`app.services.llm_fields`).
+
+The client chooses per upload; the deployment sets the default. This module
+knows which pipelines are configured, says so for the status endpoint, and
+hands the endpoints and the worker the engine and extractor to run.
+
+**Module constants**
+
+```python
+PIPELINES: tuple[PipelineName, ...]
+```
+
+### `class PipelineInfo`
+
+What a pipeline is and whether this server can run it.
+
+**Attributes:**
+- name: ``rules`` or ``ai``.
+- label: Short name for a UI.
+- available: Whether it can run here right now.
+- reason: Why not, when it cannot.
+- ocr: The OCR backend it would use.
+- extractor: The field extractor it would use.
+- data_leaves_server: Whether the document (or its text) is sent to a
+- third party. The UI must say so before a user picks it.
+- description: One sentence for the chooser.
+
+```python
+name: str
+label: str
+available: bool
+reason: str
+ocr: str
+extractor: str
+data_leaves_server: bool
+description: str
+```
+
+### `class ResolvedPipeline`
+
+A pipeline ready to run: the engine to read with and, for ``ai``, the model.
+
+```python
+name: str
+engine: Any
+llm: Any | None
+```
+
+### `vision_configured`
+
+```python
+def vision_configured(settings: Any | None = None) -> bool
+```
+
+### `ai_configured`
+
+```python
+def ai_configured(settings: Any | None = None) -> bool
+```
+
+### `describe`
+
+```python
+def describe(settings: Any | None = None, *, local_ocr_available: bool | None = None) -> list[PipelineInfo]
+```
+
+Both pipelines, as the status endpoint reports them.
+
+**Args:**
+- settings: Application settings.
+- local_ocr_available: Whether the configured OCR backend can run; looked
+- up when not given.
+
+### `reset_pipelines`
+
+```python
+def reset_pipelines() -> None
+```
+
+Drops the cached clients (tests, or after settings change).
+
+### `vision_engine`
+
+```python
+def vision_engine(settings: Any | None = None) -> Any
+```
+
+The shared Azure Vision client.
+
+### `llm_extractor`
+
+```python
+def llm_extractor(settings: Any | None = None) -> Any
+```
+
+The shared Azure OpenAI client.
+
+### `resolve`
+
+```python
+def resolve(name: str | None, default_engine: Callable[[], Any], settings: Any | None = None) -> ResolvedPipeline
+```
+
+Turns a requested pipeline name into something that can run.
+
+**Args:**
+- name: ``rules``, ``ai``, or None for the deployment default.
+- default_engine: Builds (or returns) the configured OCR backend. A
+- callable so the AI pipeline with Azure Vision never loads PaddleOCR.
+- settings: Application settings.
+
+**Raises:**
+- BadRequestError: An unknown name, or ``ai`` on a server without Azure
+- OpenAI configured.
+
+**Module-private helpers:** `_fingerprint`, `_ensure_built`
 
 ---
 
@@ -5426,6 +5774,33 @@ warnings: list[str]
 evidence: list[FieldEvidenceResponse]
 ```
 
+### `class DocumentClassificationResponse`(BaseModel)
+
+What kind of document the scan is, decided before the fields are read.
+
+**Attributes:**
+- kind: The recognised kind.
+- label: Human-readable name for it.
+- confidence: 0-1, ordinal rather than calibrated — a clear title match
+- ranks above a body-cue guess, which is what a reviewer needs.
+- invoice_like: Whether an invoice record can be created from this. A
+- purchase order, proforma, challan or receipt is reviewed, not
+- imported.
+- document_type: ``INV`` / ``CRN`` / ``DBN`` when invoice-like, else null.
+- evidence: The cues that fired, most influential first (``title:``,
+- ``body:``, ``mentions:``, ``structure:``).
+- runner_up: The second-placed kind when the call was close.
+
+```python
+kind: DocumentKind
+label: str
+confidence: float
+invoice_like: bool
+document_type: Literal['INV', 'CRN', 'DBN'] | None
+evidence: list[str]
+runner_up: DocumentKind | None
+```
+
 ### `class ExtractedInvoiceFieldsResponse`(BaseModel)
 
 Best-effort structured values found in the recognised text.
@@ -5455,6 +5830,13 @@ Best-effort structured values found in the recognised text.
 - plus per-field evidence and cross-field warnings. This is what the
 - invoice form should be built from; the flat lists above remain for
 - a reviewer scanning for anything the role assignment missed.
+- classification: What kind of document this is. Read it first: the
+- fields above are extracted from anything, and a purchase order
+- produces a perfectly plausible set of them.
+- extraction_method: ``rules`` or ``ai`` — which pipeline produced this.
+- extraction_notes: Messages for the reviewer from the pipeline: values
+- the model proposed that were not on the page, a fallback from AI
+- to rules, printed charges the form cannot hold.
 
 ```python
 gstins: list[str]
@@ -5474,7 +5856,18 @@ currency: str | None
 line_items: list[ExtractedLineItemResponse]
 key_values: dict[str, list[str]]
 structured: StructuredInvoiceResponse
+classification: DocumentClassificationResponse
+extraction_method: str
+extraction_notes: list[str]
 ```
+
+### `normalise_extracted_fields`
+
+```python
+def normalise_extracted_fields(stored: dict[str, Any] | None) -> dict[str, Any] | None
+```
+
+Fills in keys that did not exist when a document was scanned.
 
 ### `class OcrDocumentResponse`(BaseModel)
 
@@ -5505,9 +5898,40 @@ full_text: str
 extracted_fields: ExtractedInvoiceFieldsResponse
 ```
 
+### `class PipelineInfoResponse`(BaseModel)
+
+One of the two extraction pipelines and whether this server can run it.
+
+**Attributes:**
+- name: ``rules`` or ``ai`` — pass it as ``?pipeline=`` on upload or retry.
+- label: Short name for a chooser.
+- available: Whether it can run here right now.
+- reason: Why not, when it cannot.
+- ocr: The OCR backend it uses (``paddleocr``, ``llamaparse``, ``azure-vision``).
+- extractor: ``rules`` or ``azure-openai:<deployment>``.
+- data_leaves_server: The document or its text is sent to a third party.
+- description: One sentence for the chooser.
+
+```python
+name: str
+label: str
+available: bool
+reason: str
+ocr: str
+extractor: str
+data_leaves_server: bool
+description: str
+```
+
 ### `class OcrStatusResponse`(BaseModel)
 
 Whether the OCR stack is installed and how it is configured.
+
+**Attributes:**
+- available: The default OCR backend can run.
+- engine: Its OCR engine.
+- default_pipeline: Pipeline used when an upload names none.
+- pipelines: Both pipelines with availability, so a client can offer the choice.
 
 ```python
 available: bool
@@ -5517,6 +5941,8 @@ lang: str
 dpi: int
 max_file_mb: int
 max_pages: int
+default_pipeline: str
+pipelines: list[PipelineInfoResponse]
 ```
 
 ---
@@ -5860,9 +6286,20 @@ Returned once, when the second factor is turned on.
 **Attributes:**
 - recovery_codes: One-time codes for when the device is lost. Stored only
 - as hashes, so this is the only time they can be shown.
+- access_token: A replacement access token. Turning the second factor on
+- revokes every session opened before it — otherwise a session someone
+- else already had would keep working without ever meeting the new
+- factor — so the caller is handed a fresh pair rather than being
+- signed out in the middle of enrolment. The refresh half arrives as
+- the usual cookie. Clients must adopt this token.
+- token_type: Always ``bearer``.
+- expires_in: Access-token lifetime in seconds.
 
 ```python
 recovery_codes: list[str]
+access_token: str
+token_type: str
+expires_in: int
 ```
 
 ---
@@ -6145,7 +6582,7 @@ async def prune_revoked_tokens(db: AsyncSession) -> int
 
 Deletes revocation rows for tokens that have expired on their own.
 
-**Module-private helpers:** `_spend_refresh_token`
+**Module-private helpers:** `_spend_refresh_token`, `_revoke_every_session`
 
 ---
 
@@ -6256,6 +6693,130 @@ Deletes a client record.
 
 ---
 
+## app.services.document_classifier
+
+*Source: `app/services/document_classifier.py`*
+
+What kind of document is this?
+
+Everything downstream of OCR assumes the upload is a tax invoice. A purchase
+order, a delivery challan, a proforma, a receipt or an unrelated scan all fit
+that assumption badly — and the extractor, doing its job, produces a
+confident-looking invoice draft from whatever numbers it finds. Classifying
+first lets the UI say "this is a purchase order" and stop, route credit and
+debit notes to the CRN/DBN path, and flag anything it does not recognise.
+
+Method
+------
+Weighted cue matching, deliberately simple and explainable. Each kind has
+title cues (weighted highest when they appear at the top of the document,
+where a title sits), body cues, and structural signals that only tax documents
+carry — a GSTIN, HSN codes, tax totals. The winning kind, its margin over the
+runner-up, and the cues that fired are all returned, so the reviewer can see
+*why* and the number can be argued with.
+
+Confidence is ordinal, not calibrated: it ranks a clean title match above a
+body-cue guess, which is what a reviewer needs to decide where to look. A
+document with no cues at all is ``OTHER`` at low confidence, never silently
+an invoice.
+
+**Module constants**
+
+```python
+INVOICE_LIKE: dict[DocumentKind, str]
+_TAX_STRUCTURED: tuple[DocumentKind, ...]
+KIND_LABELS: dict[DocumentKind, str]
+TITLE_CUES: dict[DocumentKind, _Cues]
+BODY_CUES: dict[DocumentKind, _Cues]
+_TITLE_OVERRIDES: dict[DocumentKind, DocumentKind]
+```
+
+### `class DocumentKind`(str, enum.Enum)
+
+The kinds an upload is sorted into.
+
+### `class Classification`
+
+The verdict and the reasons for it.
+
+**Attributes:**
+- kind: The winning kind.
+- label: Human-readable name for it.
+- confidence: 0-1, ordinal. A title match with a clear margin sits near
+- the top; a body-cue guess in the middle; no cues at all at the
+- bottom.
+- invoice_like: Whether an invoice record can be created from this.
+- document_type: ``INV`` / ``CRN`` / ``DBN`` when invoice-like, else None.
+- evidence: The cues that fired, most influential first.
+- runner_up: The second-placed kind, when the decision was close enough
+- to be worth showing.
+
+```python
+kind: DocumentKind
+label: str
+confidence: float
+invoice_like: bool
+document_type: str | None
+evidence: list[str]
+runner_up: DocumentKind | None
+title_text: str | None
+```
+
+### `class _Tally`
+
+One kind's running score and what fed it.
+
+**Attributes:**
+- score: Total weight.
+- evidence: Human-readable cues, in the order they fired.
+- title_hit: Any title cue matched in the title region.
+- decisive_title: A title cue weighty enough to settle the kind on its own.
+- title_text: The words that decisive title matched — the document's
+- printed title, worth showing the reviewer. Weak cues are excluded:
+- "Bill" from a "Bill To:" heading is not a title.
+- weak_title_weight: Total weight of title cues below ``_DECISIVE`` —
+- words this kind shares with others ("Invoice" on a proforma).
+- cue_hit: A title or body cue fired. Structure alone never names a kind.
+
+```python
+score: float
+evidence: list[str]
+title_hit: bool
+decisive_title: bool
+title_text: str | None
+weak_title_weight: float
+cue_hit: bool
+```
+
+### `classify`
+
+```python
+def classify(text: str, *, gstins: int = 0, hsn_codes: int = 0, has_tax_totals: bool = False) -> Classification
+```
+
+Sorts a document by the words on it and the structure it carries.
+
+**Args:**
+- text: Full recognised text, one OCR line per line.
+- gstins: Checksum-valid GSTINs found — a GST-document signal.
+- hsn_codes: HSN/SAC codes found — a GST-document signal.
+- has_tax_totals: Whether IGST/CGST/SGST or a taxable value was read.
+
+**Returns:**
+- A :class:`Classification`. Never raises; an empty document is ``OTHER``.
+
+### `gstin_count`
+
+```python
+def gstin_count(text: str) -> int
+```
+
+Checksum-valid GSTINs in the text, for the structural signal.
+
+**Module-private helpers:** `_matches`, `_tally`, `_plural`
+
+---
+
 ## app.services.document_service
 
 *Source: `app/services/document_service.py`*
@@ -6292,10 +6853,15 @@ Saves an upload to disk and records it.
 ### `run_ocr`
 
 ```python
-def run_ocr(document: Document, data: bytes, engine: Any, **options: Any) -> dict[str, Any]
+def run_ocr(document: Document, data: bytes, engine: Any, *, llm: Any = None, **options: Any) -> dict[str, Any]
 ```
 
 Runs the OCR pipeline on stored bytes and records the outcome on the document.
+
+**Args:**
+- engine: The OCR backend to read the pages with.
+- llm: An Azure OpenAI extractor for the ``ai`` pipeline; None for the rules.
+- options: Passed to :func:`ocr_service.extract_document`.
 
 ### `class OcrOutcome`
 
@@ -6335,13 +6901,29 @@ The document's current status, read in its own session.
 ### `reset_orphaned_documents`
 
 ```python
-async def reset_orphaned_documents(db: AsyncSession) -> int
+async def reset_orphaned_documents(db: AsyncSession, *, older_than_seconds: int | None = None) -> int
 ```
 
 Fails documents left ``pending`` by a process that died mid-run.
 
+**Args:**
+- older_than_seconds: Only release documents queued at least this long
+- ago. Required in Redis mode: there the queue outlives the process
+- and arq re-delivers a job whose worker died, so a row that is
+- pending right after a restart is being handled by someone — failing
+- it would break every document in the queue each time an API replica
+- starts.
+
 **Returns:**
 - How many documents were released.
+
+### `fail_document`
+
+```python
+async def fail_document(document_id: int, owner_id: int, reason: str) -> None
+```
+
+Records a failure on a document from outside a request.
 
 ### `list_documents`
 
@@ -6349,11 +6931,21 @@ Fails documents left ``pending`` by a process that died mid-run.
 async def list_documents(db: AsyncSession, owner_id: int) -> list[DocumentSummary]
 ```
 
+### `get_owned_document`
+
+```python
+async def get_owned_document(db: AsyncSession, document_id: int, owner_id: int) -> Document
+```
+
+The ORM row, checked against the workspace. For callers that mutate it.
+
 ### `get_document`
 
 ```python
 async def get_document(db: AsyncSession, document_id: int, owner_id: int) -> DocumentResponse
 ```
+
+The stored document, with older extraction results brought up to shape.
 
 ### `read_file`
 
@@ -6378,7 +6970,7 @@ Associates a stored document with the invoice created from it.
 **Raises:**
 - ConflictError: The document already produced a different invoice.
 
-**Module-private helpers:** `_safe_suffix`, `_get_owned`, `_slots`
+**Module-private helpers:** `_safe_suffix`, `_get_owned`, `_extract_fields`, `_slots`
 
 ---
 
@@ -7183,6 +7775,142 @@ Cancels a registered IRN at the portal and records the cancellation.
 
 ---
 
+## app.services.llm_fields
+
+*Source: `app/services/llm_fields.py`*
+
+From the model's JSON to the same :class:`ExtractedInvoiceFields` the rules produce.
+
+The model is good at reading; it is not to be trusted about *what it read*.
+So this module does what a careful clerk would do with a colleague's
+transcription:
+
+* **Ground every identifier.** A GSTIN, invoice number, IRN, HSN code or
+  PIN the model returns must appear in the OCR text (ignoring case, spaces
+  and punctuation). One that does not is dropped and the reviewer is told.
+  Names and addresses must mostly consist of words that are on the page.
+* **Re-check what can be checked.** GSTIN check digits, ISO dates, state
+  codes, GST slabs — the same checks the rule-based path applies.
+* **Cross-validate.** The same :func:`invoice_fields.validate` runs: tax
+  that does not add up, a GSTIN whose state disagrees with the printed code,
+  a note without its preceding invoice.
+* **Say where each value came from.** Every filled field carries evidence
+  with method ``llm``, so the UI shows it the way it shows a label match,
+  and the reviewer knows it was read by a model.
+* **Classify twice.** The model names the document kind; the cue classifier
+  reads the same text. Agreement raises confidence; disagreement is shown.
+
+The output is deliberately the *same shape* as the rule-based result, so the
+frontend, the draft mapper and the eval harness need no second code path.
+
+### `class Grounder`
+
+Answers "is this actually printed on the page?".
+
+#### `has_identifier`
+
+```python
+def has_identifier(self, value: str) -> bool
+```
+
+Whether the identifier is printed, ignoring case, spaces and punctuation.
+
+#### `has_long_identifier_in_part`
+
+```python
+def has_long_identifier_in_part(self, value: str, *, window: int = 32) -> bool
+```
+
+A long code (an IRN) whose pieces are on the page even if OCR split it.
+
+#### `has_number`
+
+```python
+def has_number(self, value: float) -> bool
+```
+
+The amount appears on the page, however it was punctuated.
+
+#### `mostly_on_page`
+
+```python
+def mostly_on_page(self, phrase: str, threshold: float = 0.6) -> bool
+```
+
+Most of the phrase's words (3+ chars) are on the page.
+
+### `class _Builder`
+
+Accumulates fields, evidence and notes while the payload is walked.
+
+#### `evidence`
+
+```python
+def evidence(self, section: str, name: str, value: Any) -> None
+```
+
+#### `dropped`
+
+```python
+def dropped(self, section: str, name: str, value: Any, why: str) -> None
+```
+
+#### `party`
+
+```python
+def party(self, raw: Any, target: inv.PartyDetails, section: str) -> None
+```
+
+#### `document`
+
+```python
+def document(self, raw: Any) -> DocumentKind | None
+```
+
+#### `line_items`
+
+```python
+def line_items(self, raw: Any) -> None
+```
+
+#### `totals`
+
+```python
+def totals(self, raw: Any) -> None
+```
+
+### `from_payload`
+
+```python
+def from_payload(payload: dict[str, Any], text: str) -> ExtractedInvoiceFields
+```
+
+Maps the model's JSON onto :class:`ExtractedInvoiceFields`, checking as it goes.
+
+**Args:**
+- payload: The parsed JSON object the model returned.
+- text: The OCR text it was given — the ground truth for every check.
+
+### `extract`
+
+```python
+def extract(result: OcrDocument, llm: Any) -> ExtractedInvoiceFields
+```
+
+Runs the model on an OCR result and grounds its answer.
+
+**Args:**
+- result: The OCR output (text and, when available, positioned pages).
+- llm: An :class:`~app.core.llm_extractor.AzureOpenAIExtractor`.
+
+**Raises:**
+- Whatever the extractor raises — the caller decides whether to fall
+- back to the rules.
+
+**Module-private helpers:** `_str`, `_num`, `_bool`, `_iso_date`, `_state_code`, `_classify`
+
+---
+
 ## app.services.mfa_service
 
 *Source: `app/services/mfa_service.py`*
@@ -7690,6 +8418,15 @@ Structured hints pulled from OCR text (best effort).
 - flat lists above stay as they are: they answer "what is on the
 - page", which is still the right question for a reviewer scanning
 - for anything the role assignment missed.
+- classification: What kind of document this is (tax invoice, credit
+- note, purchase order, ...) with the cues that decided it. Read it
+- before trusting anything else here: a purchase order yields a
+- perfectly plausible-looking set of invoice fields.
+- extraction_method: ``rules`` (label vocabularies, layout, table grid)
+- or ``ai`` (Azure OpenAI, grounded against the OCR text).
+- extraction_notes: What the pipeline wants the reviewer to know: a
+- value the model proposed that was not on the page, a fallback
+- from AI to rules, a printed charge the form has no field for.
 
 ```python
 gstins: list[str]
@@ -7709,6 +8446,9 @@ currency: str | None
 line_items: list[ExtractedLineItem]
 key_values: dict[str, list[str]]
 structured: StructuredInvoice
+classification: Classification
+extraction_method: str
+extraction_notes: list[str]
 ```
 
 ### `extract_key_values`
@@ -7800,7 +8540,7 @@ Redeems a reset token and sets the new password.
 **Raises:**
 - BadRequestError: Token unknown, already used, or expired.
 
-**Module-private helpers:** `_hash`, `_as_utc`
+**Module-private helpers:** `_hash`, `_delivery_is_real`, `_as_utc`
 
 ---
 

@@ -367,6 +367,23 @@ empty and the frontend falls back to its estimate.
 Defaults were tuned on a real GST invoice: denoise is **off** (it smeared small table text), deskew on.
 Turn `denoise=true` / `binarize=true` on for noisy paper scans.
 
+### Intake is asynchronous, including retries
+
+`POST /documents/` and `POST /documents/{id}/retry` both answer `202` with the document in `pending` and do the
+reading afterwards — in the worker when `REDIS_URL` is set, in a background task otherwise. Poll
+`GET /documents/{id}`. Retry used to run inside the request, which held an HTTP connection and a worker thread
+for the whole parse on the machine that, in the deployment that matters, is not the one with the OCR models.
+
+Re-uploading identical bytes reuses the stored record, but only when the stored result answers the question
+being asked: a scan that failed, or one produced by the other pipeline, is read again rather than returned
+stale. If the queue itself is unavailable the document is marked failed and the caller told, instead of being
+left `pending` with nothing owning it. On startup, `pending` rows are released only when no queue could still
+be holding them — with Redis, arq re-delivers a job whose worker died, and failing the backlog on every API
+restart was worse than waiting.
+
+`GET /documents/{id}` fills in fields that did not exist when a document was scanned, so a client told to read
+`classification` first does not break on older rows.
+
 ### Field extraction: what, then whose
 
 The extractor runs in two passes, because they answer different questions.
@@ -441,6 +458,59 @@ may be right and the *other* one misread):
 **It does not guess.** A field with no evidence is `null`. A confidently wrong
 supplier address is worse for the person reviewing it than an empty one: the
 empty field is visibly missing, the wrong one is not.
+
+### Two extraction pipelines
+
+Every upload and every re-run names a pipeline (`?pipeline=rules|ai`); `EXTRACTION_PIPELINE` is only the
+default, and `GET /ocr/status` lists both with `available` and `reason` so a client can offer the choice.
+
+| | `rules` | `ai` |
+|---|---|---|
+| Reads the page | PaddleOCR on this server (or LlamaParse) | **Azure AI Vision Read** (`app/core/azure_vision_engine.py`); falls back to the local OCR backend when Vision is not configured |
+| Fills the fields | Label vocabularies, layout, the table grid, role assignment (`invoice_fields.py`) | **Azure OpenAI** chat deployment with a strict JSON schema prompt (`app/core/llm_extractor.py`) |
+| Cost / privacy | Free; nothing leaves the server | Billed per page and per token; the document (Vision) and its text (OpenAI) go to Azure — the status endpoint says `data_leaves_server: true` and the UI repeats it |
+| Strength | Deterministic; every value shows the label that found it | Layouts the rules have never seen; messy scans; free-text addresses |
+| Output | `ExtractedInvoiceFields` | The **same shape**, so the UI, the draft mapper and the eval harness have one code path |
+
+The model is not trusted on its own word. `app/services/llm_fields.py` does what a careful clerk does with a
+colleague's transcription: every GSTIN, invoice number, IRN, HSN code and PIN it returns must appear in the OCR
+text (case, spaces and punctuation ignored; a wrapped IRN is matched in pieces) or it is **dropped and reported**
+in `extraction_notes`; names and addresses must mostly consist of words on the page; GSTIN check digits, ISO
+dates, state codes and GST slabs are re-checked; the same cross-field `validate()` runs; every filled field
+carries evidence with method `llm`; and the model's document kind is cross-checked against the cue classifier
+(agreement raises confidence, disagreement names the runner-up). A total the model appears to have *computed*
+rather than read is kept but flagged. If the model is down, rate limited or answers nonsense, the rules run
+instead and the first note says so — a readable document never fails because a model did.
+
+Azure Vision returns line geometry, so its pages feed the same table-grid reconstruction as PaddleOCR's. The
+first live run on the reference scan read 105 lines in 4 s and extracted in 6 s; the redacted GSTINs came back
+as fragments and were reported as "printed incomplete or unclear", not as misreads.
+
+Settings: `AZURE_VISION_ENDPOINT`, `AZURE_VISION_KEY` (optional), `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`,
+`AZURE_OPENAI_DEPLOYMENT` (`gpt-4.1`), `AZURE_OPENAI_API_VERSION`, `AZURE_TIMEOUT_SECONDS`. They live in `.env`,
+never in the repository; `EXTRACTION_PIPELINE=ai` refuses to start without the OpenAI three.
+
+### What kind of document is it?
+
+Everything above assumes the upload is a tax invoice, and the extractor will find plausible "invoice fields" on
+a purchase order, a delivery challan or a proforma just as readily. So the result carries a verdict first:
+`extracted_fields.classification` (`app/services/document_classifier.py`) names the kind — tax invoice, credit
+note, debit note, bill of supply, proforma, purchase order, delivery challan, payment receipt, e-way bill, or
+*other* — with an ordinal confidence, the cues that decided it (`title: TAX INVOICE`, `body: PO No`,
+`structure: 2 GSTINs, tax totals`), and the runner-up when the call was close.
+
+It is weighted cue matching, not a model: titles at the top of the page count most, the same words elsewhere
+count a little, body phrases that belong to one kind ("please supply", "received with thanks", "against
+invoice") add to it, and GST structure — checksum-valid GSTINs, HSN codes, tax totals — lifts every GST
+document kind equally so it separates "GST document" from "purchase order" without choosing between an
+invoice and a note. A decisive title owns its weak words: "PROFORMA INVOICE" is a proforma, not an invoice.
+A page with no recognisable title or structure is *other* at low confidence — never silently an invoice.
+
+`invoice_like` says whether an invoice record can be created from it at all, and `document_type` gives the
+`DocDtls.Typ` it should become (`INV`, `CRN`, `DBN`). The frontend routes credit and debit notes to the
+note path (which needs the preceding invoice, read from the document when printed), and puts a warning —
+not a create button — in front of anything else. Documents scanned before this existed have no verdict;
+re-running OCR classifies them.
 
 ### Measuring extraction quality
 
@@ -570,6 +640,16 @@ client and seller records it was built from are not — this is the document tha
 it as a download. There is still no server-rendered PDF archive; the signed QR *is* printed on the invoice
 (`InvoicePreview` renders it as an image, which the GST rules require), but the rendered page is not stored.
 
+### A manually recorded IRN is verified, not trusted
+
+An IRN is a SHA-256 over the seller GSTIN, financial year, document type and document number, so
+`POST /invoices/{id}/irn` recomputes it and refuses one that resolves to a different document. Pasting the IRN
+from the wrong browser tab used to lock the invoice — no edits, no deletion — under another document's identity.
+
+For the same reason a registered invoice cannot be cancelled with a plain `PATCH {"status": "cancelled"}`: that
+would change our ledger while the IRN stayed live at the portal, and the GST return built from this data would
+disagree with the IRP's. Cancellation goes through `POST /invoices/{id}/einvoice/cancel`, and the status follows.
+
 ### Per-workspace credentials
 
 The `IRP_*` settings serve one company. A workspace can store its own portal login with
@@ -577,7 +657,9 @@ The `IRP_*` settings serve one company. A workspace can store its own portal log
 GSTIN they act for, and NIC's public key as PEM text. Secrets are encrypted at rest and only their last characters
 are ever returned. From then on that workspace files under its own GSTIN through its own client
 (`irp.get_irp_client_for_workspace`), and `GET /invoices/irp/status` reports `workspace_credentials: true`.
-`DELETE` falls back to the deployment's settings. Rotating `SECRET_KEY` makes stored secrets undecryptable — the
+`DELETE` falls back to the deployment's settings. The GSTIN is checked against the workspace's seller profile:
+the portal only issues an IRN under the GSTIN that signs in, so credentials for another taxpayer would fail
+every submission with 2148 while the status endpoint still reported the workspace as live. Rotating `SECRET_KEY` makes stored secrets undecryptable — the
 read model reports `decryptable: false` and the owner re-enters them.
 
 ### Duplicates
@@ -638,8 +720,20 @@ token the same way rather than merely dropping the cookie — a copy taken earli
 one wins. Rows are pruned at startup once the token would have expired anyway. Tokens issued before rotation
 existed carry no `jti` and are refused; users sign in once more after the deploy.
 
+**A token presented twice is treated as a theft, not a mistake.** Re-presenting a rotated token means two
+parties hold descendants of the same one; refusing that single exchange would leave the other chain working
+for the rest of the week. So the account's `token_version` is bumped — every session ends — and an
+`auth.refresh_token_reused` event is written. Both happen in their own session, because the request that
+discovered it is about to fail with a 401 and take its transaction with it.
+
+**Enabling the second factor ends sessions that never met it.** People turn MFA on precisely when they think
+someone else is in the account, and stateless tokens would otherwise keep working for a week. `POST /auth/mfa/enable`
+therefore bumps `token_version` and hands the caller a replacement pair in the response (plus the usual cookie),
+so enrolment does not sign you out midway. Clients must adopt the returned `access_token`.
+
 `POST /auth/logout` is unauthenticated and always `204`: a client whose access token has already expired must
-still be able to end its session. To revoke every outstanding token at once, change the password — that bumps
+still be able to end its session. It reads the token from the body as well as the cookie, so an integration
+running with `REFRESH_TOKEN_IN_BODY` can revoke rather than wait for expiry. To revoke every outstanding token at once, change the password — that bumps
 `token_version`, which every token carries.
 
 ### Second factor (TOTP)
@@ -905,6 +999,11 @@ lets it run a different release from the API without deserialisation surprises.
 
 Honest about what this is not, so nobody discovers it in production:
 
+- **The audit chain is serialised per transaction on PostgreSQL.** Concurrent audited writes take a short
+  advisory lock around the read-then-insert rather than colliding on the `prev_hash` index. Throughput of
+  state-changing endpoints is bounded by that lock; it has not been measured under load.
+- **`create_all` no longer runs on PostgreSQL.** Alembic owns the schema there, so a fresh database must be
+  migrated (`alembic upgrade head`, which the Dockerfile does) before the API will serve it.
 - **The NIC client has not run against a live portal.** It has been driven through a fake transport that
   performs the real RSA/AES; the first real run needs sandbox credentials from NIC or a GSP.
 - **No server-rendered PDF archive of the issued invoice.** The filed INV-01 is frozen and the signed QR is

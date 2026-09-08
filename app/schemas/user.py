@@ -362,6 +362,17 @@ class MfaEnabledResponse(BaseModel):
     Attributes:
         recovery_codes: One-time codes for when the device is lost. Stored only
             as hashes, so this is the only time they can be shown.
+        access_token: A replacement access token. Turning the second factor on
+            revokes every session opened before it — otherwise a session someone
+            else already had would keep working without ever meeting the new
+            factor — so the caller is handed a fresh pair rather than being
+            signed out in the middle of enrolment. The refresh half arrives as
+            the usual cookie. Clients must adopt this token.
+        token_type: Always ``bearer``.
+        expires_in: Access-token lifetime in seconds.
     """
 
     recovery_codes: list[str]
+    access_token: str
+    token_type: str = "bearer"  # nosec B105
+    expires_in: int

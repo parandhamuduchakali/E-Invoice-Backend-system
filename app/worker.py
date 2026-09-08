@@ -65,6 +65,8 @@ async def run_document_ocr(
     Returns:
         The document's terminal status, which arq stores as the job result.
     """
+    from app.exceptions import AppError
+    from app.models.document import DocumentStatus
     from app.services import document_service, ocr_service
 
     # PreprocessOptions is a frozen dataclass and cannot cross Redis, so it
@@ -74,8 +76,28 @@ async def run_document_ocr(
     if preprocess is not None:
         job_options["options"] = ocr_service.PreprocessOptions(**preprocess)
 
+    # The enqueuer chose a pipeline by name; only a name crosses Redis. The
+    # engine factory is a callable so the AI pipeline with Azure Vision never
+    # pays for loading PaddleOCR.
+    from app.core import pipelines
+
+    requested = job_options.pop("pipeline", None)
+    try:
+        resolved = pipelines.resolve(requested, _engine)
+    except AppError as exc:
+        # The API accepted the pipeline, so this worker's environment differs
+        # from the API's — a split deployment where only one side has the Azure
+        # keys. Nothing here can fix that, and re-running would fail the same
+        # way, so the row is failed with the reason instead of being abandoned
+        # as 'pending' for ever.
+        logger.error("Worker cannot run the '%s' pipeline: %s", requested, exc.message)
+        await document_service.fail_document(
+            document_id, owner_id, f"The worker cannot run the '{requested}' pipeline: {exc.message}"
+        )
+        return DocumentStatus.FAILED.value
+
     outcome = await document_service.process_document(
-        document_id, owner_id, _engine(), **job_options
+        document_id, owner_id, resolved.engine, llm=resolved.llm, **job_options
     )
 
     # arq retries a job by re-raising, and only up to max_tries. Raising for a

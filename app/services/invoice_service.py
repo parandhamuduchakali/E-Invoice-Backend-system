@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core import gst
 from app.exceptions import (
     BadRequestError,
     BusinessRuleError,
@@ -26,8 +27,9 @@ from app.exceptions import (
     NotFoundError,
     PermissionDeniedError,
 )
+from app.models.audit import AuditAction
 from app.models.client import Client
-from app.models.invoice import STATUS_TRANSITIONS, Invoice, InvoiceStatus, LineItem
+from app.models.invoice import STATUS_TRANSITIONS, DocumentType, Invoice, InvoiceStatus, LineItem
 from app.models.user import User
 from app.schemas.gst import EInvoiceReadinessResponse, IrnRecordRequest
 from app.schemas.invoice import (
@@ -38,7 +40,7 @@ from app.schemas.invoice import (
     LineItemRequest,
     PaginatedInvoicesResponse,
 )
-from app.services import einvoice_service
+from app.services import audit_service, einvoice_service
 
 logger = logging.getLogger(__name__)
 
@@ -389,6 +391,18 @@ async def refresh_overdue(db: AsyncSession, owner_id: int, force: bool = False) 
     changed = result.rowcount or 0
     if changed:
         logger.info("Marked %d invoice(s) overdue for owner id=%d.", changed, owner_id)
+        # A status change nobody asked for is exactly the kind a reader of the
+        # trail cannot reconstruct later. One row per sweep, not per invoice:
+        # the sweep runs at most once a day per workspace.
+        await audit_service.record(
+            db,
+            action=AuditAction.INVOICE_UPDATED,
+            entity_type="invoice",
+            summary=f"{changed} sent invoice(s) passed their due date and were marked overdue.",
+            workspace_id=owner_id,
+            actor_email="system",
+            changes=audit_service.context(count=changed, on=today),
+        )
     return changed
 
 
@@ -586,6 +600,20 @@ async def update_invoice(
                 f"Invoice '{invoice.invoice_number}' cannot move from '{invoice.status.value}' to "
                 f"'{new_status.value}'. Allowed: {', '.join(sorted(s.value for s in allowed)) or 'none'}."
             )
+        # Cancelling here would only change our ledger: the IRN stays live at the
+        # portal, the document remains legally issued, and the GST return built
+        # from this data would disagree with the IRP's. Cancellation of a
+        # registered document is the portal's decision, not ours.
+        if (
+            new_status == InvoiceStatus.CANCELLED
+            and invoice.irn
+            and invoice.irn_cancelled_at is None
+        ):
+            raise BusinessRuleError(
+                f"Invoice '{invoice.invoice_number}' is registered with IRN '{invoice.irn}'. "
+                "Cancel it at the portal first (POST /invoices/{id}/einvoice/cancel, within 24 "
+                "hours of registration); the status follows automatically."
+            )
 
     if invoice.irn:
         locked = set(update_data) - _POST_IRN_EDITABLE_FIELDS
@@ -601,6 +629,23 @@ async def update_invoice(
         update_data["source_reference"] = new_ref
         if new_ref and new_ref != invoice.source_reference:
             await _ensure_source_reference_unused(db, owner_id, new_ref, exclude_invoice_id=invoice.id)
+
+    # The create payload validates these together; an update sees one field at a
+    # time, so the rules have to be re-checked against the merged document —
+    # otherwise a PATCH can produce a state the create endpoint would refuse:
+    # a credit note with nothing to amend, or a due date before the issue date.
+    merged_type = update_data.get("document_type", invoice.document_type)
+    merged_issue = update_data.get("issue_date", invoice.issue_date)
+    merged_due = update_data.get("due_date", invoice.due_date)
+    if merged_due and merged_issue and merged_due < merged_issue:
+        raise BusinessRuleError("The due date must be on or after the issue date.")
+    if merged_type in (DocumentType.CRN, DocumentType.DBN):
+        merged_ref = update_data.get("preceding_invoice_number", invoice.preceding_invoice_number)
+        merged_ref_date = update_data.get("preceding_invoice_date", invoice.preceding_invoice_date)
+        if not (merged_ref and merged_ref_date):
+            raise BusinessRuleError(
+                f"A {merged_type.value} needs the number and date of the invoice it amends."
+            )
 
     replace_items = update_data.pop("line_items", None)
 
@@ -708,6 +753,23 @@ async def record_irn(
     errors = einvoice_service.readiness_errors(invoice, invoice.owner, invoice.client)
     if errors:
         raise BusinessRuleError("Cannot record IRN: " + " ".join(errors))
+
+    # The IRN is a hash of the seller's GSTIN, the financial year, the document
+    # type and its number, so it can be checked rather than trusted. Pasting the
+    # one from the wrong browser tab would otherwise lock this invoice — no
+    # edits, no deletion — under another document's identity.
+    expected = gst.compute_irn(
+        invoice.owner.gstin or "",
+        gst.financial_year(invoice.issue_date),  # already an ISO string column
+        invoice.document_type.value,
+        invoice.invoice_number,
+    )
+    if payload.irn.lower() != expected.lower():
+        raise BusinessRuleError(
+            f"That IRN does not belong to invoice '{invoice.invoice_number}'. An IRN is derived from "
+            "the seller GSTIN, financial year, document type and document number, and this one "
+            "resolves to a different document. Check that you copied it from the right invoice."
+        )
 
     invoice.irn = payload.irn
     invoice.ack_no = payload.ack_no
