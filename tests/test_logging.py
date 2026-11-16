@@ -53,7 +53,7 @@ def test_json_logs_to_file_with_request_id_and_extras(tmp_path: Path) -> None:
         assert handler_line["logger"] == "app.test"
 
         access = next(entry for entry in lines if entry["logger"] == "app.access")
-        assert access["message"].startswith("GET /ping?x=1 -> 200 in ")
+        assert access["message"].startswith("GET /ping -> 200 in ")
         assert access["method"] == "GET" and access["status"] == 200 and access["duration_ms"] >= 0
         assert access["request_id"] == "abc123"
     finally:

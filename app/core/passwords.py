@@ -50,6 +50,8 @@ def validate_password(password: str, *, email: str | None = None) -> None:
         raise ValueError(f"Password must be at least {MIN_LENGTH} characters.")
     if len(password) > MAX_LENGTH:
         raise ValueError(f"Password must be at most {MAX_LENGTH} characters.")
+    if len(password.encode("utf-8")) > 72:
+        raise ValueError("Password must be at most 72 UTF-8 bytes for bcrypt.")
 
     lowered = password.lower()
     core = _STRIP_RE.sub("", lowered)

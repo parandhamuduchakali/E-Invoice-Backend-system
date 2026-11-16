@@ -117,26 +117,46 @@ async def reset_password(db: AsyncSession, token: str, new_password: str) -> Use
     Raises:
         BadRequestError: Token unknown, already used, or expired.
     """
-    row = (
-        await db.execute(select(PasswordResetToken).where(PasswordResetToken.token_hash == _hash(token)))
-    ).scalar_one_or_none()
     now = datetime.now(UTC)
-    if row is None or row.used_at is not None or _as_utc(row.expires_at) < now:
+    # Claim with one conditional write. A prior SELECT followed by an ORM
+    # mutation allows two requests to redeem the same link concurrently.
+    user_id = (
+        await db.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.token_hash == _hash(token),
+                PasswordResetToken.used_at.is_(None),
+                PasswordResetToken.expires_at > now,
+            )
+            .values(used_at=now)
+            .returning(PasswordResetToken.user_id)
+        )
+    ).scalar_one_or_none()
+    if user_id is None:
         logger.warning("Password reset attempted with an invalid or expired token.")
         raise BadRequestError("This password reset link is invalid or has expired. Request a new one.")
 
-    user = (await db.execute(select(User).where(User.id == row.user_id))).scalar_one_or_none()
+    user = (
+        await db.execute(
+            select(User).where(User.id == user_id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     if user is None or not user.is_active:
         raise BadRequestError("This password reset link is no longer valid.")
 
     user.hashed_password = hash_password(new_password)
     user.token_version = (user.token_version or 0) + 1  # sign out every existing session
-    row.used_at = now
+    await invalidate_pending_resets(db, user.id)
     await db.flush()
     logger.info("Password reset completed for user id=%d; earlier sessions revoked.", user.id)
     return user
 
 
-def _as_utc(value: datetime) -> datetime:
-    """SQLite hands back naive datetimes; treat them as UTC."""
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+async def invalidate_pending_resets(db: AsyncSession, user_id: int) -> None:
+    """Changing credentials also revokes links delivered to the old inbox."""
+    await db.execute(
+        update(PasswordResetToken)
+        .where(PasswordResetToken.user_id == user_id, PasswordResetToken.used_at.is_(None))
+        .values(used_at=datetime.now(UTC))
+    )

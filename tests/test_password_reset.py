@@ -11,6 +11,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.core import mailer
 from app.core.rate_limit import login_limiter
 from app.models.password_reset import PasswordResetToken
@@ -113,7 +114,12 @@ async def test_garbage_and_short_tokens(client: AsyncClient) -> None:
 
 async def test_reset_revokes_existing_access_and_refresh_tokens(client: AsyncClient, outbox: list[mailer.Email]) -> None:
     await register(client)
-    old = (await login(client, "a@x.com", PASSWORD)).json()
+    signed_in = await login(client, "a@x.com", PASSWORD)
+    old = signed_in.json()
+    # The JSON body hides refresh tokens by default. Save the actual cookie
+    # before reset clears it, so replay tests revocation rather than absence.
+    old_refresh = signed_in.cookies.get(get_settings().refresh_cookie_name)
+    assert old_refresh
     headers = {"Authorization": f"Bearer {old['access_token']}"}
     assert (await client.get(f"{AUTH}/me", headers=headers)).status_code == 200
 
@@ -123,7 +129,9 @@ async def test_reset_revokes_existing_access_and_refresh_tokens(client: AsyncCli
     revoked = await client.get(f"{AUTH}/me", headers=headers)
     assert revoked.status_code == 401
     assert "revoked" in revoked.json()["detail"]
-    assert (await client.post(f"{AUTH}/refresh", json={"refresh_token": old["refresh_token"]})).status_code == 401
+    refreshed = await client.post(f"{AUTH}/refresh", json={"refresh_token": old_refresh})
+    assert refreshed.status_code == 401
+    assert "revoked" in refreshed.json()["detail"]
 
     fresh = (await login(client, "a@x.com", NEW_PASSWORD)).json()
     assert (await client.get(f"{AUTH}/me", headers={"Authorization": f"Bearer {fresh['access_token']}"})).status_code == 200

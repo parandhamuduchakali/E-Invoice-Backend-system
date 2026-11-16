@@ -18,6 +18,17 @@
 # touching web capacity, and either can restart without losing a job.
 #
 # Backups: deploy/backup.sh and deploy/restore.sh. CI restores what it backs up.
+x-extraction-environment: &extraction-environment
+  EXTRACTION_PIPELINE: ${EXTRACTION_PIPELINE:-rules}
+  OCR_BACKEND: ${OCR_BACKEND:-paddle}
+  LLAMA_CLOUD_API_KEY: ${LLAMA_CLOUD_API_KEY:-}
+  AZURE_VISION_ENDPOINT: ${AZURE_VISION_ENDPOINT:-}
+  AZURE_VISION_KEY: ${AZURE_VISION_KEY:-}
+  AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+  AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+  AZURE_OPENAI_DEPLOYMENT: ${AZURE_OPENAI_DEPLOYMENT:-gpt-4.1}
+  AZURE_OPENAI_API_VERSION: ${AZURE_OPENAI_API_VERSION:-2024-10-21}
+
 services:
   db:
     image: postgres:16-alpine
@@ -81,11 +92,16 @@ services:
   api:
     build: .
     depends_on:
+      migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
-    environment:
+    environment: &application-environment
+      <<: *extraction-environment
       # asyncpg, not psycopg: the app uses an async engine throughout.
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-einvoice}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-einvoice}
       ENVIRONMENT: production
@@ -103,6 +119,17 @@ services:
       # dist/; an empty directory simply leaves the API-only behaviour.
       FRONTEND_DIST: /app/frontend
       LOG_FORMAT: json
+      EMAIL_BACKEND: ${EMAIL_BACKEND:-console}
+      FRONTEND_URL: https://${SITE_ADDRESS:-localhost}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USE_TLS: "true"
+      LOGFIRE_ENABLED: ${LOGFIRE_ENABLED:-false}
+      LOGFIRE_TOKEN: ${LOGFIRE_TOKEN:-}
+      LOGFIRE_SERVICE_NAME: e-invoice-backend
       # Safe only because the API is not published: every request arrives via
       # Caddy, which replaces the client-supplied X-Forwarded-For.
       TRUST_PROXY_HEADERS: "true"
@@ -127,10 +154,22 @@ services:
       - ${FRONTEND_DIST_PATH:-./frontend-dist}:/app/frontend:ro
 
   # OCR runs here, not in the API. Scale with: docker compose up -d --scale worker=3
+  # A single migration owner gates API and workers; neither can consume old
+  # queued jobs against an out-of-date schema while the API is migrating.
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment: *application-environment
+
   worker:
     build: .
     command: ["arq", "app.worker.WorkerSettings"]
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       db:
@@ -138,6 +177,7 @@ services:
       minio-init:
         condition: service_completed_successfully
     environment:
+      <<: *extraction-environment
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-einvoice}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-einvoice}
       ENVIRONMENT: production
       SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in .env}

@@ -1,0 +1,11 @@
+version: 1
+id: f1deb614-888c-4be2-b458-4fc00c4d26cb
+name: azure-qa
+slug: azure-qa
+protocol: http
+interceptRequests: true
+port: 4011
+scenarios:
+  - name: default
+    path: ./default.js
+    default: true

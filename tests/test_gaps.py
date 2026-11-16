@@ -395,7 +395,8 @@ async def test_failed_ocr_is_recorded_and_can_be_retried(
     listed = (await client.get(DOCS, headers=auth_headers)).json()
     assert len(listed) == 1
     doc = listed[0]
-    assert doc["status"] == "failed" and "engine exploded" in doc["error"]
+    assert doc["status"] == "failed" and "OCR engine failed" in doc["error"]
+    assert "engine exploded" not in doc["error"] and "engine exploded" not in r.text
 
     fake_engine.fail = False
     # Retry answers 202 and re-reads in the background, exactly as the upload

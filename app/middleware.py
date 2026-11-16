@@ -16,13 +16,17 @@ and background tasks are unaffected.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
 
+from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse
+
 from app.config import get_settings
-from app.core import metrics
+from app.core import metrics, observability
 from app.core.request_context import (
     USER_AGENT_MAX_LENGTH,
     client_ip_var,
@@ -41,6 +45,43 @@ logger = logging.getLogger("app.access")
 REQUEST_ID_HEADER = b"x-request-id"
 FORWARDED_FOR_HEADER = b"x-forwarded-for"
 USER_AGENT_HEADER = b"user-agent"
+
+
+class RequestBodyLimitMiddleware:
+    """Bound incoming bytes before JSON/multipart parsing and upload spooling."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        content_length = _header(scope, b"content-length")
+        if content_length is not None:
+            try:
+                length = int(content_length)
+                if length < 0:
+                    raise ValueError
+            except ValueError:
+                await JSONResponse({"error": "BAD_REQUEST", "detail": "Invalid Content-Length."}, status_code=400)(scope, receive, send)
+                return
+            if length > self.max_bytes:
+                await JSONResponse({"error": "PAYLOAD_TOO_LARGE", "detail": "Request body exceeds the configured limit."}, status_code=413)(scope, receive, send)
+                return
+        received = 0
+
+        async def bounded_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise HTTPException(413, "Request body exceeds the configured limit.")
+            return message
+
+        await self.app(scope, bounded_receive, send)
 
 
 def _header(scope: Scope, name: bytes) -> str | None:
@@ -83,7 +124,7 @@ class RequestContextMiddleware:
             return
 
         incoming = _header(scope, REQUEST_ID_HEADER)
-        request_id = incoming[:64] if incoming else uuid.uuid4().hex
+        request_id = incoming if incoming and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", incoming) else uuid.uuid4().hex
         token = request_id_var.set(request_id)
         # Read by app.services.audit_service so audit rows carry the caller's
         # identity without every service taking a Request parameter.
@@ -92,6 +133,7 @@ class RequestContextMiddleware:
 
         status_code = 500
         started = time.perf_counter()
+        telemetry_span = observability.start_request(scope.get("method", "OTHER"))
 
         async def send_with_header(message: Message) -> None:
             nonlocal status_code
@@ -99,31 +141,41 @@ class RequestContextMiddleware:
                 status_code = message["status"]
                 headers = list(message.get("headers", []))
                 headers.append((REQUEST_ID_HEADER, request_id.encode("latin-1")))
+                present = {name.lower() for name, _ in headers}
+                for name, value in (
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"no-referrer"),
+                    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+                ):
+                    if name not in present:
+                        headers.append((name, value))
+                if scope.get("path", "").startswith("/api/") and b"cache-control" not in present:
+                    headers.append((b"cache-control", b"no-store"))
                 message["headers"] = headers
             await send(message)
 
         try:
             await self.app(scope, receive, send_with_header)
         finally:
-            elapsed = time.perf_counter() - started
-            duration_ms = elapsed * 1000
-            path = scope.get("path", "")
-            # Labelled by route template, never the resolved path: one series
-            # per route rather than one per invoice id.
-            metrics.observe_request(
-                scope.get("method", "-"), metrics.route_template(scope), status_code, elapsed
-            )
-            if path not in self.skip_paths:
-                level = logging.ERROR if status_code >= 500 else logging.WARNING if status_code >= 400 else logging.INFO
-                logger.log(
-                    level,
-                    "%s %s -> %d in %.1f ms",
-                    scope.get("method", "-"),
-                    path + (f"?{scope['query_string'].decode()}" if scope.get("query_string") else ""),
-                    status_code,
-                    duration_ms,
-                    extra={"method": scope.get("method"), "path": path, "status": status_code, "duration_ms": round(duration_ms, 1)},
-                )
-            request_id_var.reset(token)
-            client_ip_var.reset(ip_token)
-            user_agent_var.reset(agent_token)
+            try:
+                elapsed = time.perf_counter() - started
+                duration_ms = elapsed * 1000
+                observability.finish_request(telemetry_span, scope, status_code, duration_ms)
+                raw_method = scope.get("method", "OTHER")
+                method = raw_method if raw_method in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"} else "OTHER"
+                route = metrics.route_template(scope)
+                try:
+                    metrics.observe_request(method, route, status_code, elapsed)
+                except Exception:
+                    logger.debug("Request metrics could not be recorded.")
+                if scope.get("path", "") not in self.skip_paths:
+                    level = logging.ERROR if status_code >= 500 else logging.WARNING if status_code >= 400 else logging.INFO
+                    logger.log(
+                        level, "%s %s -> %d in %.1f ms", method, route, status_code, duration_ms,
+                        extra={"method": method, "path": route, "status": status_code, "duration_ms": round(duration_ms, 1)},
+                    )
+            finally:
+                request_id_var.reset(token)
+                client_ip_var.reset(ip_token)
+                user_agent_var.reset(agent_token)

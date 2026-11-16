@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 
@@ -69,6 +70,83 @@ async def test_create_invoice_computes_totals(
     assert body["invoice_number"] == f"INV-{YEAR}-0001"
     assert len(body["line_items"]) == 2
     assert body["line_items"][0]["amount"] == 200.0
+
+
+@pytest.mark.parametrize("field", ["quantity", "unit_price", "discount", "gst_rate"])
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+async def test_non_finite_item_numbers_are_rejected(client, auth_headers, client_id, field, value):
+    item = {"description": "Test", "quantity": 1, "unit_price": 1, field: value}
+    response = await client.post(
+        INVOICES_URL, headers=auth_headers, json=invoice_payload(client_id, line_items=[item])
+    )
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+async def test_non_finite_invoice_discount_is_rejected(client, auth_headers, client_id, value):
+    response = await client.post(
+        INVOICES_URL, headers=auth_headers, json=invoice_payload(client_id, discount=value)
+    )
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("item", [
+    {"description": "Tiny", "quantity": 0.0004, "unit_price": 1},
+    {"description": "Rounded discount", "quantity": 3, "unit_price": 0.004, "discount": 0.01},
+    {"description": "Large", "quantity": 1, "unit_price": 1e100},
+    {"description": "Large product", "quantity": 1e11, "unit_price": 1000},
+])
+async def test_invoice_rejects_unrepresentable_numbers(client, auth_headers, client_id, item):
+    response = await client.post(
+        INVOICES_URL, headers=auth_headers, json=invoice_payload(client_id, line_items=[item])
+    )
+    assert response.status_code == 422, response.text
+
+
+async def test_invoice_discount_cannot_make_total_negative(client, auth_headers, client_id):
+    response = await client.post(
+        INVOICES_URL, headers=auth_headers, json=invoice_payload(client_id, discount=276)
+    )
+    assert response.status_code == 422, response.text
+
+
+async def test_item_discount_uses_stored_half_up_rounding(client, auth_headers, client_id):
+    # The service first rounds a 0.005 unit price to 0.01. Validation must use
+    # that same amount rather than Python's binary/banker's rounding.
+    item = {"description": "Fractional", "quantity": 3, "unit_price": 0.005, "discount": 0.03}
+    response = await client.post(
+        INVOICES_URL, headers=auth_headers, json=invoice_payload(client_id, line_items=[item])
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["line_items"][0]["taxable_value"] == 0
+
+
+async def test_overdue_sweep_cache_is_published_only_after_commit(db_session):
+    from app.models.client import Client
+    from app.models.invoice import Invoice, InvoiceStatus
+    from app.models.user import User
+    from app.services import invoice_service
+
+    seller = User(email="overdue@example.com", full_name="Test", hashed_password="x")
+    db_session.add(seller)
+    await db_session.flush()
+    buyer = Client(owner_id=seller.id, name="Buyer", email="buyer@example.com")
+    db_session.add(buyer)
+    await db_session.flush()
+    invoice = Invoice(
+        owner_id=seller.id, client_id=buyer.id, invoice_number="OVERDUE-TEST",
+        issue_date="2000-01-01", due_date="2000-01-02", status=InvoiceStatus.SENT,
+    )
+    db_session.add(invoice)
+    await db_session.commit()
+    owner_id = seller.id
+
+    assert await invoice_service.refresh_overdue(db_session, owner_id) == 1
+    assert owner_id not in invoice_service._overdue_swept
+    await db_session.rollback()
+    assert await invoice_service.refresh_overdue(db_session, owner_id) == 1
+    await db_session.commit()
+    assert invoice_service._overdue_swept[owner_id] == date.today().isoformat()
 
 
 async def test_invoice_numbers_are_sequential_per_owner(

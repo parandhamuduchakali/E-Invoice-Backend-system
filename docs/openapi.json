@@ -1,6 +1,48 @@
 {
   "components": {
     "schemas": {
+      "AnswerResponse": {
+        "properties": {
+          "abstained": {
+            "default": false,
+            "title": "Abstained",
+            "type": "boolean"
+          },
+          "answer": {
+            "title": "Answer",
+            "type": "string"
+          },
+          "citations": {
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            },
+            "title": "Citations",
+            "type": "array"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "answer",
+          "mode",
+          "method"
+        ],
+        "title": "AnswerResponse",
+        "type": "object"
+      },
       "AuditEventResponse": {
         "description": "One recorded event.\n\nAttributes:\n    id: Primary key; also the insertion order.\n    occurred_at: UTC timestamp the event was recorded.\n    workspace_id: Workspace the event belongs to (null for anonymous events).\n    actor_id: Acting user id, or null when the account has since been deleted.\n    actor_email: Actor's address as captured at the time of the event.\n    actor_role: Actor's role at the time of the event.\n    action: Namespaced action, e.g. ``invoice.irn_recorded``.\n    entity_type: Resource kind the event is about.\n    entity_id: Identifier of that resource, as text.\n    summary: One human-readable sentence.\n    changes: ``{field: {\"from\": old, \"to\": new}}`` for updates, or free-form\n        context for other actions; secrets removed, long values abbreviated.\n    request_id: Correlates the event with the access log.\n    ip_address: Caller's address.\n    user_agent: Caller's User-Agent.",
         "properties": {
@@ -44,6 +86,7 @@
           "changes": {
             "anyOf": [
               {
+                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -218,6 +261,58 @@
           "file"
         ],
         "title": "Body_upload_document_api_v1_documents__post",
+        "type": "object"
+      },
+      "Citation": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "page_number": {
+            "title": "Page Number",
+            "type": "integer"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "source": {
+            "enum": [
+              "text",
+              "table",
+              "visual"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "page_number",
+          "text",
+          "source",
+          "score"
+        ],
+        "title": "Citation",
         "type": "object"
       },
       "ClientCreateRequest": {
@@ -1143,6 +1238,7 @@
           "extracted_fields": {
             "anyOf": [
               {
+                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -1799,6 +1895,7 @@
           },
           "discount": {
             "default": 0.0,
+            "maximum": 9999999999999.99,
             "minimum": 0.0,
             "title": "Discount",
             "type": "number"
@@ -2417,6 +2514,7 @@
           "discount": {
             "anyOf": [
               {
+                "maximum": 9999999999999.99,
                 "minimum": 0.0,
                 "type": "number"
               },
@@ -2928,6 +3026,7 @@
           },
           "discount": {
             "default": 0.0,
+            "maximum": 9999999999999.99,
             "minimum": 0.0,
             "title": "Discount",
             "type": "number"
@@ -2963,6 +3062,7 @@
           },
           "quantity": {
             "exclusiveMinimum": 0.0,
+            "maximum": 999999999999.999,
             "title": "Quantity",
             "type": "number"
           },
@@ -2980,6 +3080,7 @@
             "title": "Unit"
           },
           "unit_price": {
+            "maximum": 9999999999999.99,
             "minimum": 0.0,
             "title": "Unit Price",
             "type": "number"
@@ -3641,6 +3742,49 @@
         "title": "PipelineInfoResponse",
         "type": "object"
       },
+      "QuestionRequest": {
+        "properties": {
+          "mode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "text",
+              "table",
+              "visual"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "page_number": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Number"
+          },
+          "question": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          },
+          "use_model": {
+            "default": false,
+            "title": "Use Model",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "QuestionRequest",
+        "type": "object"
+      },
       "RefreshRequest": {
         "description": "Optional payload for POST /api/v1/auth/refresh.\n\nBrowsers send nothing: the refresh token travels in the HttpOnly cookie.\nThe field remains for API clients running with ``REFRESH_TOKEN_IN_BODY``.",
         "properties": {
@@ -3681,6 +3825,53 @@
           "new_password"
         ],
         "title": "ResetPasswordRequest",
+        "type": "object"
+      },
+      "RetrievalStatus": {
+        "properties": {
+          "indexed": {
+            "title": "Indexed",
+            "type": "boolean"
+          },
+          "model_available": {
+            "title": "Model Available",
+            "type": "boolean"
+          },
+          "pages": {
+            "title": "Pages",
+            "type": "integer"
+          },
+          "text_embedding": {
+            "title": "Text Embedding",
+            "type": "string"
+          },
+          "visual_embedding": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visual Embedding"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "indexed",
+          "pages",
+          "text_embedding",
+          "visual_embedding",
+          "model_available"
+        ],
+        "title": "RetrievalStatus",
         "type": "object"
       },
       "ShipToDetails": {
@@ -4984,7 +5175,7 @@
     },
     "/api/v1/auth/logout": {
       "post": {
-        "description": "Clear the refresh cookie so the session cannot be renewed.\n\nDeliberately unauthenticated and always ``204``: a client whose access\ntoken has already expired must still be able to drop its cookie, and a\ncaller with no session has nothing to report.  The refresh token is\nrevoked server-side so a copy taken earlier is useless from now on; the\naccess token is stateless and simply falls out of the SPA's memory. To\nrevoke every outstanding token at once, change the password, which bumps\n``token_version``.",
+        "description": "Clear the refresh cookie so the session cannot be renewed.\n\nDeliberately unauthenticated and always ``204``: a client whose access\ntoken has already expired must still be able to drop its cookie, and a\ncaller with no session has nothing to report.  The refresh token is\nrevoked server-side so a copy taken earlier is useless from now on; the\naccess token is stateless and simply falls out of the SPA's memory. To\nrevoke every outstanding token at once, change the password, which bumps\n``token_version``.\n\nCookie-authenticated requests from an untrusted browser origin are refused\nwith 403, before rotating/revoking a token or clearing the cookie.",
         "operationId": "logout_api_v1_auth_logout_post",
         "requestBody": {
           "content": {
@@ -5209,7 +5400,7 @@
     },
     "/api/v1/auth/refresh": {
       "post": {
-        "description": "Exchange a valid refresh token for a new access + refresh token pair.\n\nBrowsers send no body at all \u2014 the token rides in the HttpOnly cookie.  A\nbody is still accepted for API clients that hold the token themselves.  The\nrotated refresh token replaces the cookie.\n\nNot audited: the SPA calls this on a timer, so recording it would bury the\nevents a reviewer is looking for under one row per half hour per session.\nThe sign-in that started the session is recorded instead.\n\nRaises:\n    401 Unauthorised: No token presented, or the token is invalid, expired,\n        revoked by a password reset, or the account is deactivated.",
+        "description": "Exchange a valid refresh token for a new access + refresh token pair.\n\nBrowsers send no body at all \u2014 the token rides in the HttpOnly cookie.  A\nbody is still accepted for API clients that hold the token themselves.  The\nrotated refresh token replaces the cookie.\n\nNot audited: the SPA calls this on a timer, so recording it would bury the\nevents a reviewer is looking for under one row per half hour per session.\nThe sign-in that started the session is recorded instead.\n\nRaises:\n    401 Unauthorised: No token presented, or the token is invalid, expired,\n        revoked by a password reset, or the account is deactivated.\n    403 Forbidden: An untrusted browser origin presented the refresh cookie.",
         "operationId": "refresh_api_v1_auth_refresh_post",
         "requestBody": {
           "content": {
@@ -6043,6 +6234,80 @@
         ]
       }
     },
+    "/api/v1/documents/{document_id}/ask": {
+      "post": {
+        "operationId": "ask_api_v1_documents__document_id__ask_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Workspace-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnswerResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Ask",
+        "tags": [
+          "Document Q&A"
+        ]
+      }
+    },
     "/api/v1/documents/{document_id}/file": {
       "get": {
         "description": "Streams the stored upload back as a download.\n\nServed as ``attachment`` with ``X-Content-Type-Options: nosniff`` so the\nfile is never rendered as active content in the caller's origin, and with\na sanitised ``filename`` so a crafted name cannot inject header syntax.",
@@ -6103,6 +6368,206 @@
         "summary": "Download the original file",
         "tags": [
           "Documents"
+        ]
+      }
+    },
+    "/api/v1/documents/{document_id}/index-visual": {
+      "post": {
+        "description": "Opt into local CLIP (first call downloads model weights); no page leaves the server.",
+        "operationId": "index_visual_api_v1_documents__document_id__index_visual_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Workspace-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrievalStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Index Visual",
+        "tags": [
+          "Document Q&A"
+        ]
+      }
+    },
+    "/api/v1/documents/{document_id}/pages/{page_number}": {
+      "get": {
+        "operationId": "page_preview_api_v1_documents__document_id__pages__page_number__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "page_number",
+            "required": true,
+            "schema": {
+              "title": "Page Number",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Workspace-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Page Preview",
+        "tags": [
+          "Document Q&A"
+        ]
+      }
+    },
+    "/api/v1/documents/{document_id}/retrieval": {
+      "get": {
+        "operationId": "retrieval_status_api_v1_documents__document_id__retrieval_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Workspace-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrievalStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Retrieval Status",
+        "tags": [
+          "Document Q&A"
         ]
       }
     },
@@ -6997,6 +7462,7 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "additionalProperties": true,
                   "title": "Response Einvoice Payload Api V1 Invoices  Invoice Id  Einvoice Get",
                   "type": "object"
                 }
@@ -7138,6 +7604,7 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "additionalProperties": true,
                   "title": "Response Filed Einvoice Api V1 Invoices  Invoice Id  Einvoice Filed Get",
                   "type": "object"
                 }
@@ -7800,7 +8267,7 @@
     },
     "/api/v1/users/{user_id}": {
       "patch": {
-        "description": "Change a member's role, linked client, display name or active flag.\n\nRaises:\n    404 Not Found: Unknown user or a user in another manager's workspace.\n    403 Forbidden: Role not assignable, or changing your own role / deactivating yourself.\n    422 Unprocessable Entity: ``client`` role without a client record.",
+        "description": "Change a member's role, linked client, display name or active flag.\n\nRaises:\n    404 Not Found: Unknown user or a user in another manager's workspace.\n    403 Forbidden: Role not assignable, changing your own role / deactivating yourself,\n        or changing your own password without the password-change endpoint.\n    422 Unprocessable Entity: ``client`` role without a client record.",
         "operationId": "update_user_api_v1_users__user_id__patch",
         "parameters": [
           {

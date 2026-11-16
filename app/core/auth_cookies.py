@@ -19,9 +19,9 @@ The cookie is additionally:
   every invoice request that has no use for it.
 
 Deployments whose SPA is on a genuinely different site must set
-``REFRESH_COOKIE_SAMESITE=none`` (which forces ``Secure``); the CORS allow-list
-still decides who may read the response, and a forged refresh only rotates the
-victim's own tokens without revealing them.
+``REFRESH_COOKIE_SAMESITE=none`` (which forces ``Secure``). Cookie refresh and
+logout additionally reject untrusted browser origins before modifying the
+session; CORS alone only controls who may read a response.
 
 Non-browser clients
 -------------------
@@ -33,10 +33,12 @@ back everything the cookie bought.
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from fastapi import Request, Response
 
 from app.config import get_settings
-from app.exceptions import InvalidTokenError
+from app.exceptions import InvalidTokenError, PermissionDeniedError
 from app.schemas.user import RefreshRequest, TokenResponse
 
 
@@ -104,10 +106,34 @@ def presented(request: Request, payload: RefreshRequest | None) -> str:
         InvalidTokenError: When neither source carried one.  Reported as a 401
             rather than a 422 because "your session is over, sign in again" is
             what actually happened.
+        PermissionDeniedError: A cookie came from an untrusted browser origin.
     """
     if payload is not None and payload.refresh_token:
         return payload.refresh_token
     from_cookie = request.cookies.get(get_settings().refresh_cookie_name)
     if from_cookie:
+        _check_cookie_origin(request)
         return from_cookie
     raise InvalidTokenError("No refresh token was presented.")
+
+
+def _check_cookie_origin(request: Request) -> None:
+    """Refuse cross-origin cookie mutations even with SameSite=None cookies.
+
+    CORS controls response visibility; a forged request can still rotate or
+    revoke a cookie before the browser hides the response. Browsers send an
+    Origin on these POSTs. Header-less API clients can continue using cookies.
+    """
+    settings = get_settings()
+    origin = request.headers.get("origin")
+    if origin is None:
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            raise PermissionDeniedError("Untrusted origin for a cookie-authenticated request.")
+        return
+    trusted = {allowed.rstrip("/") for allowed in settings.origins_list if allowed != "*"}
+    if settings.frontend_url:
+        frontend = urlsplit(settings.frontend_url)
+        trusted.add(f"{frontend.scheme}://{frontend.netloc}")
+    trusted.add(str(request.base_url).rstrip("/"))
+    if origin not in trusted:
+        raise PermissionDeniedError("Untrusted origin for a cookie-authenticated request.")

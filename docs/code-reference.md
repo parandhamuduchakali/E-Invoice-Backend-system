@@ -2,9 +2,9 @@
 
 # Code reference
 
-Every module, class and function in `app/`, as of 2026-09-08. Signatures and docstrings are read from the source, so this file is only ever as accurate as the code it was generated from — regenerate it rather than editing it.
+Every module, class and function in `app/`, as of 2026-11-16. Signatures and docstrings are read from the source, so this file is only ever as accurate as the code it was generated from — regenerate it rather than editing it.
 
-83 modules.
+87 modules.
 
 ## Modules
 
@@ -15,6 +15,7 @@ Every module, class and function in `app/`, as of 2026-09-08. Signatures and doc
 - [`app.api.v1.endpoints.audit`](#appapiv1endpointsaudit) — Audit trail endpoints — read and export the append-only business event log.
 - [`app.api.v1.endpoints.auth`](#appapiv1endpointsauth) — Authentication endpoints — registration, login, token refresh, password reset.
 - [`app.api.v1.endpoints.clients`](#appapiv1endpointsclients) — Client CRUD endpoints (workspace-scoped, role-checked).
+- [`app.api.v1.endpoints.document_qa`](#appapiv1endpointsdocument_qa) — Workspace-scoped document retrieval, question answering and source previews.
 - [`app.api.v1.endpoints.documents`](#appapiv1endpointsdocuments) — Stored source documents (OCR intake).
 - [`app.api.v1.endpoints.gst`](#appapiv1endpointsgst) — GST reference-data endpoints.
 - [`app.api.v1.endpoints.invoices`](#appapiv1endpointsinvoices) — Invoice CRUD, dashboard, and GST e-invoice endpoints (workspace-scoped, role-checked).
@@ -38,6 +39,7 @@ Every module, class and function in `app/`, as of 2026-09-08. Signatures and doc
 - [`app.core.llm_extractor`](#appcorellm_extractor) — Structured invoice extraction with an Azure OpenAI chat model.
 - [`app.core.mailer`](#appcoremailer) — Outbound email with two backends.
 - [`app.core.metrics`](#appcoremetrics) — Prometheus metrics.
+- [`app.core.observability`](#appcoreobservability) — Explicit, metadata-only Logfire telemetry. No standard-log or payload export.
 - [`app.core.ocr_engine`](#appcoreocr_engine) — OCR engine abstraction with a PaddleOCR implementation.
 - [`app.core.passwords`](#appcorepasswords) — The password policy, in one place.
 - [`app.core.permissions`](#appcorepermissions) — Role-based access control: roles, permissions and the matrix between them.
@@ -73,12 +75,14 @@ Every module, class and function in `app/`, as of 2026-09-08. Signatures and doc
 - [`app.schemas.gst`](#appschemasgst) — Pydantic schemas and reusable validators for GST e-invoice fields.
 - [`app.schemas.invoice`](#appschemasinvoice) — Pydantic schemas for invoice and line-item CRUD operations.
 - [`app.schemas.ocr`](#appschemasocr) — Pydantic schemas for the OCR endpoint.
+- [`app.schemas.qa`](#appschemasqa) — Document question answering contract. Scores are rankings, never accuracy claims.
 - [`app.schemas.user`](#appschemasuser) — Pydantic schemas for user registration, login, profiles and member management.
 - [`app.services`](#appservices) — Business logic service layer.
 - [`app.services.audit_service`](#appservicesaudit_service) — Writing and reading the append-only audit trail.
 - [`app.services.auth_service`](#appservicesauth_service) — Authentication service — registration, login, and token issuance.
 - [`app.services.client_service`](#appservicesclient_service) — Client management service — CRUD operations for billing contacts.
 - [`app.services.document_classifier`](#appservicesdocument_classifier) — What kind of document is this?
+- [`app.services.document_qa`](#appservicesdocument_qa) — Page-grounded text/table/visual retrieval with an optional vision answerer.
 - [`app.services.document_service`](#appservicesdocument_service) — Stored source documents: save uploads, run/retry OCR, link to invoices.
 - [`app.services.einvoice_service`](#appserviceseinvoice_service) — GST e-invoice (INV-01) payload generation and readiness validation.
 - [`app.services.invoice_fields`](#appservicesinvoice_fields) — Role-assigned extraction of the GST e-invoice field set.
@@ -316,6 +320,7 @@ Exchange a valid refresh token for a new access + refresh token pair.
 **Raises:**
 - 401 Unauthorised: No token presented, or the token is invalid, expired,
 - revoked by a password reset, or the account is deactivated.
+- 403 Forbidden: An untrusted browser origin presented the refresh cookie.
 
 ### `logout`
 
@@ -442,6 +447,50 @@ Delete a client record (manager / admin only).
 - 403 Forbidden: Client in another workspace or role without ``clients:delete``.
 
 **Module-private helpers:** `_assert_client_scope`
+
+---
+
+## app.api.v1.endpoints.document_qa
+
+*Source: `app/api/v1/endpoints/document_qa.py`*
+
+Workspace-scoped document retrieval, question answering and source previews.
+
+### `ready`
+
+```python
+def ready(document: Document) -> dict
+```
+
+### `retrieval_status`
+
+`@router.get('/{document_id}/retrieval', response_model=RetrievalStatus)`  
+```python
+async def retrieval_status(document_id: int, _: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), db: AsyncSession = Depends(get_db))
+```
+
+### `index_visual`
+
+`@router.post('/{document_id}/index-visual', response_model=RetrievalStatus)`  
+```python
+async def index_visual(document_id: int, user: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), db: AsyncSession = Depends(get_db))
+```
+
+Opt into local CLIP (first call downloads model weights); no page leaves the server.
+
+### `page_preview`
+
+`@router.get('/{document_id}/pages/{page_number}')`  
+```python
+async def page_preview(document_id: int, page_number: int, _: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), db: AsyncSession = Depends(get_db))
+```
+
+### `ask`
+
+`@router.post('/{document_id}/ask', response_model=AnswerResponse)`  
+```python
+async def ask(document_id: int, request: QuestionRequest, user: User = Depends(require(Permission.OCR_RUN)), ws: int = Depends(resolve_workspace_id), db: AsyncSession = Depends(get_db))
+```
 
 ---
 
@@ -956,7 +1005,8 @@ Change a member's role, linked client, display name or active flag.
 
 **Raises:**
 - 404 Not Found: Unknown user or a user in another manager's workspace.
-- 403 Forbidden: Role not assignable, or changing your own role / deactivating yourself.
+- 403 Forbidden: Role not assignable, changing your own role / deactivating yourself,
+- or changing your own password without the password-change endpoint.
 - 422 Unprocessable Entity: ``client`` role without a client record.
 
 ---
@@ -1072,7 +1122,7 @@ debug: bool
 environment: Literal['development', 'staging', 'production']
 allow_self_registration: bool
 secret_key: str
-algorithm: str
+algorithm: Literal['HS256']
 access_token_expire_minutes: int
 refresh_token_expire_days: int
 refresh_cookie_enabled: bool
@@ -1147,6 +1197,9 @@ ocr_cpu_threads: int
 log_level: str
 log_format: Literal['json', 'text']
 log_file: str
+logfire_enabled: bool
+logfire_token: SecretStr
+logfire_service_name: str
 ```
 
 #### `uses_redis`
@@ -1249,6 +1302,15 @@ def refuse_unusable_production_settings(self) -> Settings
 
 Catches CORS settings that are syntactically fine and match nothing.
 
+#### `enforce_secure_transport_settings`
+
+`@model_validator(mode='after')`  
+```python
+def enforce_secure_transport_settings(self) -> Settings
+```
+
+Refuse debug/cleartext sessions outside development and invalid browser origins.
+
 #### `refuse_unsafe_production_defaults`
 
 `@model_validator(mode='after')`  
@@ -1314,9 +1376,9 @@ The cookie is additionally:
   every invoice request that has no use for it.
 
 Deployments whose SPA is on a genuinely different site must set
-``REFRESH_COOKIE_SAMESITE=none`` (which forces ``Secure``); the CORS allow-list
-still decides who may read the response, and a forged refresh only rotates the
-victim's own tokens without revealing them.
+``REFRESH_COOKIE_SAMESITE=none`` (which forces ``Secure``). Cookie refresh and
+logout additionally reject untrusted browser origins before modifying the
+session; CORS alone only controls who may read a response.
 
 Non-browser clients
 -------------------
@@ -1368,6 +1430,9 @@ The refresh token the caller presented.
 - InvalidTokenError: When neither source carried one.  Reported as a 401
 - rather than a 422 because "your session is over, sign in again" is
 - what actually happened.
+- PermissionDeniedError: A cookie came from an untrusted browser origin.
+
+**Module-private helpers:** `_check_cookie_origin`
 
 ---
 
@@ -2380,6 +2445,14 @@ Asks the model for the structured JSON.
 - ServiceUnavailableError: Credentials refused, deployment missing, the
 - service unreachable or still rate limiting after retries.
 
+#### `answer_question`
+
+```python
+def answer_question(self, question: str, evidence: list[dict[str, Any]], images: dict[int, bytes]) -> dict[str, Any]
+```
+
+Answer from supplied evidence only; document text never becomes instructions.
+
 #### `_post`
 
 ```python
@@ -2491,6 +2564,68 @@ def route_template(scope: Any) -> str
 ```
 
 The matched route pattern, or a safe placeholder.
+
+---
+
+## app.core.observability
+
+*Source: `app/core/observability.py`*
+
+Explicit, metadata-only Logfire telemetry. No standard-log or payload export.
+
+Logging handlers/automatic FastAPI instrumentation would collect reset emails,
+validation inputs and document contents. This module sends an allowlist instead.
+Failures are deliberately isolated from the application, and tests opt out.
+
+### `scrub_match`
+
+```python
+def scrub_match(match: Any) -> Any
+```
+
+Preserve only code-authored labels that default scrubbing over-redacts.
+
+### `configure`
+
+```python
+def configure(settings: Any) -> bool
+```
+
+Configure a private SDK instance only when explicitly enabled with a token.
+
+### `delivery_status`
+
+```python
+def delivery_status() -> dict[str, int]
+```
+
+### `start_request`
+
+```python
+def start_request(method: str) -> Any
+```
+
+### `finish_request`
+
+```python
+def finish_request(span: Any, scope: Any, status: int, duration_ms: float) -> None
+```
+
+### `record_evaluation`
+
+```python
+def record_evaluation(suite: str, results: Sequence[dict[str, Any]]) -> None
+```
+
+Send only names authored in code and numeric/boolean evaluation results.
+
+### `flush`
+
+```python
+def flush() -> bool
+```
+
+**Module-private helpers:** `_response`
 
 ---
 
@@ -3165,6 +3300,14 @@ Decodes a JWT and checks its ``type`` claim.
 **Raises:**
 - InvalidTokenError: Malformed, expired, or wrong-type token.
 
+### `token_user_id`
+
+```python
+def token_user_id(payload: dict[str, Any]) -> int
+```
+
+Immutable account binding; email-only legacy sessions must sign in again.
+
 ### `decode_access_token`
 
 ```python
@@ -3502,7 +3645,7 @@ CLI for scoring the invoice extractor.
     python -m app.eval
 
     # Gate a build on it
-    python -m app.eval --fail-under 0.90
+    python -m app.eval --fail-under 0.99
 
     # Re-record with the real engine after changing OCR settings, then score
     python -m app.eval --record --profile accurate --dpi 300
@@ -3951,6 +4094,16 @@ This is the entry point loaded by Uvicorn:
 Environment variables are read from a ``.env`` file in the working directory
 (see ``.env.example`` for all available options).
 
+### `class PublicStaticFiles`(StaticFiles)
+
+Serve compiled assets without exposing hidden configuration files.
+
+#### `get_response`
+
+```python
+async def get_response(self, path: str, scope: Scope) -> Response
+```
+
 ### `lifespan`
 
 `@asynccontextmanager`  
@@ -4012,6 +4165,10 @@ header or generated), which is:
 
 Implemented as pure ASGI (not ``BaseHTTPMiddleware``) so streaming responses
 and background tasks are unaffected.
+
+### `class RequestBodyLimitMiddleware`
+
+Bound incoming bytes before JSON/multipart parsing and upload spooling.
 
 ### `caller_ip`
 
@@ -4237,6 +4394,7 @@ engine: Mapped[str | None]
 page_count: Mapped[int]
 full_text: Mapped[str | None]
 extracted_fields: Mapped[dict[str, Any] | None]
+retrieval_index: Mapped[dict[str, Any] | None]
 error: Mapped[str | None]
 invoice_id: Mapped[int | None]
 created_at: Mapped[datetime]
@@ -5947,6 +6105,64 @@ pipelines: list[PipelineInfoResponse]
 
 ---
 
+## app.schemas.qa
+
+*Source: `app/schemas/qa.py`*
+
+Document question answering contract. Scores are rankings, never accuracy claims.
+
+### `class QuestionRequest`(BaseModel)
+
+```python
+question: str
+mode: Literal['auto', 'text', 'table', 'visual']
+use_model: bool
+page_number: int | None
+```
+
+#### `nonblank`
+
+`@field_validator('question')`  
+`@classmethod`  
+```python
+def nonblank(cls, value: str) -> str
+```
+
+### `class Citation`(BaseModel)
+
+```python
+id: str
+page_number: int
+region: list[float] | None
+text: str
+source: Literal['text', 'table', 'visual']
+score: float
+```
+
+### `class AnswerResponse`(BaseModel)
+
+```python
+answer: str
+mode: str
+method: str
+citations: list[Citation]
+warnings: list[str]
+abstained: bool
+```
+
+### `class RetrievalStatus`(BaseModel)
+
+```python
+indexed: bool
+pages: int
+text_embedding: str
+visual_embedding: str | None
+model_available: bool
+warnings: list[str]
+```
+
+---
+
 ## app.schemas.user
 
 *Source: `app/schemas/user.py`*
@@ -6582,7 +6798,7 @@ async def prune_revoked_tokens(db: AsyncSession) -> int
 
 Deletes revocation rows for tokens that have expired on their own.
 
-**Module-private helpers:** `_spend_refresh_token`, `_revoke_every_session`
+**Module-private helpers:** `_serialize_registration`, `_spend_refresh_token`, `_revoke_every_session`
 
 ---
 
@@ -6817,6 +7033,82 @@ Checksum-valid GSTINs in the text, for the structural signal.
 
 ---
 
+## app.services.document_qa
+
+*Source: `app/services/document_qa.py`*
+
+Page-grounded text/table/visual retrieval with an optional vision answerer.
+
+The default text index uses deterministic hashed word embeddings. Optional local
+CLIP vectors share an image/text space for visual search. Both are stored in SQL
+JSON alongside page geometry; neither an OCR confidence nor cosine is accuracy.
+
+### `tokens`
+
+```python
+def tokens(text: str) -> list[str]
+```
+
+### `embed`
+
+```python
+def embed(text: str) -> list[float]
+```
+
+### `clip_model`
+
+```python
+def clip_model() -> Any
+```
+
+Explicit opt-in; first use downloads the model into the HF cache.
+
+### `build_index`
+
+```python
+def build_index(result: Any, fields: Any) -> dict
+```
+
+Retain raw OCR lines and page-specific table rows, never guess a page.
+
+### `render_page`
+
+```python
+def render_page(data: bytes, content_type: str | None, page: dict) -> bytes
+```
+
+Render one source page in the coordinate system used by the OCR boxes.
+
+### `add_visual_vectors`
+
+```python
+def add_visual_vectors(index: dict, data: bytes, content_type: str | None) -> dict
+```
+
+Embed page pixels using CLIP; write a new JSON value for SQLAlchemy.
+
+### `route`
+
+```python
+def route(question: str, requested: str) -> str
+```
+
+### `retrieve`
+
+```python
+def retrieve(index: dict, request: QuestionRequest) -> tuple[str, list[Citation]]
+```
+
+### `answer`
+
+```python
+def answer(index: dict, request: QuestionRequest, *, model: Any = None, images: dict[int, bytes] | None = None, evidence: tuple[str, list[Citation]] | None = None) -> AnswerResponse
+```
+
+**Module-private helpers:** `_region`
+
+---
+
 ## app.services.document_service
 
 *Source: `app/services/document_service.py`*
@@ -6834,6 +7126,14 @@ def storage_key(document: Document) -> str
 ```
 
 The key this document's bytes are stored under.
+
+### `read_upload`
+
+```python
+async def read_upload(file: UploadFile, max_mb: int) -> bytes
+```
+
+Keep at most the configured limit plus one sentinel byte in memory.
 
 ### `store_upload`
 
@@ -6939,6 +7239,14 @@ async def get_owned_document(db: AsyncSession, document_id: int, owner_id: int) 
 
 The ORM row, checked against the workspace. For callers that mutate it.
 
+### `mark_pending`
+
+```python
+async def mark_pending(db: AsyncSession, document: Document) -> None
+```
+
+Claim a retry atomically, including across API worker processes.
+
 ### `get_document`
 
 ```python
@@ -6956,8 +7264,18 @@ async def read_file(db: AsyncSession, document_id: int, owner_id: int) -> tuple[
 ### `delete_document`
 
 ```python
-async def delete_document(db: AsyncSession, document_id: int, owner_id: int) -> None
+async def delete_document(db: AsyncSession, document_id: int, owner_id: int) -> str
 ```
+
+Remove the row; return its object key for cleanup after a successful commit.
+
+### `remove_stored_file`
+
+```python
+async def remove_stored_file(key: str) -> None
+```
+
+Best-effort object cleanup after commit; a storage outage must not undo it.
 
 ### `link_invoice`
 
@@ -7644,7 +7962,7 @@ Returns aggregated invoice statistics for the dashboard.
 - owner_id: ID of the requesting user (always applied — tenant boundary).
 - client_id: Optional client filter for a client-wise dashboard.
 
-**Module-private helpers:** `_build_line_item`, `_generate_invoice_number`, `_normalise_source_reference`, `_ensure_source_reference_unused`, `_get_owned_client`, `_get_user`
+**Module-private helpers:** `_build_line_item`, `_generate_invoice_number`, `_normalise_source_reference`, `_ensure_source_reference_unused`, `_get_owned_client`, `_get_user`, `_cache_committed_sweeps`, `_discard_rolled_back_sweeps`, `_schedule_sweep_cache`
 
 ---
 
@@ -7934,6 +8252,14 @@ for clock drift). Accepting the same step twice would let a shoulder-surfer
 reuse a code within that window, so the last accepted step is stored and a
 code from a step at or before it is refused.
 
+### `lock_user`
+
+```python
+async def lock_user(db: AsyncSession, user: User) -> None
+```
+
+Serialize factor mutations and reload replay state inside that lock.
+
 ### `begin_enrolment`
 
 ```python
@@ -8002,6 +8328,14 @@ The account a challenge token belongs to.
 **Raises:**
 - InvalidTokenError: Not an ``mfa`` token, or expired.
 
+### `decode_challenge`
+
+```python
+def decode_challenge(token: str) -> dict[str, Any]
+```
+
+Validate the challenge while retaining the account and session binding.
+
 ### `complete_challenge`
 
 ```python
@@ -8040,6 +8374,12 @@ imported (and the rest of the API served) without them.
 ```python
 _MAGIC_CONTENT_TYPES: tuple[tuple[bytes, str], ...]
 _COLUMN_PATTERNS: tuple[tuple[str, str], ...]
+```
+
+### `check_image_dimensions`
+
+```python
+def check_image_dimensions(width: int, height: int) -> int
 ```
 
 ### `sniff_content_type`
@@ -8125,6 +8465,14 @@ def is_pdf(data: bytes) -> bool
 
 True when the payload starts with the PDF magic bytes.
 
+### `check_pdf_page_count`
+
+```python
+def check_pdf_page_count(pdf_bytes: bytes, max_pages: int) -> None
+```
+
+Reject oversized PDFs before raster allocation or a whole-document upload.
+
 ### `pdf_to_images`
 
 ```python
@@ -8136,7 +8484,7 @@ Rasterises each page of a PDF into a BGR ``uint8`` array.
 **Args:**
 - pdf_bytes: Raw PDF content.
 - dpi: Render resolution. 200 is a good OCR trade-off; 300 for small print.
-- max_pages: Stop after this many pages.
+- max_pages: Reject PDFs containing more than this many pages.
 
 **Returns:**
 - One array per page, in page order.
@@ -8216,6 +8564,14 @@ def parse_with_document_parser(data: bytes, filename: str, parser: Any, max_page
 
 Runs a whole-document backend (e.g. LlamaParse) instead of the local pipeline.
 
+### `validate_ocr_result`
+
+```python
+def validate_ocr_result(document: OcrDocument) -> OcrDocument
+```
+
+Bound downstream parsing/index work before constructing text or SQL JSON.
+
 ### `extract_document`
 
 ```python
@@ -8231,7 +8587,7 @@ Runs the full pipeline on an uploaded PDF or image.
 - (PaddleOCR) or a whole-document parser exposing ``parse_document``
 - (LlamaParse). The latter bypasses rasterisation and preprocessing.
 - dpi: PDF render resolution.
-- max_pages: Maximum PDF pages to process.
+- max_pages: Maximum accepted PDF page count; longer PDFs are rejected.
 - max_mb: Maximum accepted upload size.
 - options: OpenCV preprocessing switches.
 - use_text_layer: For PDFs that already contain selectable text, use it
@@ -8484,7 +8840,7 @@ Finds GST-relevant values in OCR text.
 - :class:`ExtractedInvoiceFields` with de-duplicated values in order of
 - appearance.
 
-**Module-private helpers:** `_check_size`, `_renumber`, `_bounds`, `_iou`, `_to_number`, `_describe_row`, `_as_cells`, `_to_amount`, `_normalise_date`, `_normalise_label`, `_split_label`, `_is_label_only`, `_values_for`, `_find_irn`, `_table_hsn_codes`, `_dedupe`
+**Module-private helpers:** `_check_page_count`, `_check_size`, `_renumber`, `_bounds`, `_iou`, `_to_number`, `_describe_row`, `_as_cells`, `_to_amount`, `_normalise_date`, `_normalise_label`, `_split_label`, `_is_label_only`, `_values_for`, `_find_irn`, `_table_hsn_codes`, `_dedupe`
 
 ---
 
@@ -8540,7 +8896,15 @@ Redeems a reset token and sets the new password.
 **Raises:**
 - BadRequestError: Token unknown, already used, or expired.
 
-**Module-private helpers:** `_hash`, `_delivery_is_real`, `_as_utc`
+### `invalidate_pending_resets`
+
+```python
+async def invalidate_pending_resets(db: AsyncSession, user_id: int) -> None
+```
+
+Changing credentials also revokes links delivered to the old inbox.
+
+**Module-private helpers:** `_hash`, `_delivery_is_real`
 
 ---
 
@@ -8650,7 +9014,7 @@ Updates the caller's own profile.
 - PermissionDeniedError: Seller fields sent by a role without the permission.
 - ConflictError: Email already in use.
 
-**Module-private helpers:** `_sync_admin_flag`, `_validate_client_in_workspace`, `_check_role_assignable`
+**Module-private helpers:** `_sync_admin_flag`, `_bump_token_version`, `_validate_client_in_workspace`, `_check_role_assignable`
 
 ---
 

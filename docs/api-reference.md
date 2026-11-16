@@ -12,6 +12,7 @@ Authenticate with `POST /api/v1/auth/login`, then send `Authorization: Bearer <a
 - [Authentication](#authentication) — 11 routes
 - [Clients](#clients) — 5 routes
 - [Documents](#documents) — 6 routes
+- [Document Q&A](#document-qa) — 4 routes
 - [GST](#gst) — 2 routes
 - [Invoices](#invoices) — 16 routes
 - [OCR](#ocr) — 2 routes
@@ -175,6 +176,9 @@ access token is stateless and simply falls out of the SPA's memory. To
 revoke every outstanding token at once, change the password, which bumps
 ``token_version``.
 
+Cookie-authenticated requests from an untrusted browser origin are refused
+with 403, before rotating/revoking a token or clearing the cookie.
+
 **Request body** (`application/json`): `RefreshRequest` or `null`
 
 | Status | Body |
@@ -287,6 +291,7 @@ The sign-in that started the session is recorded instead.
 Raises:
     401 Unauthorised: No token presented, or the token is invalid, expired,
         revoked by a password reset, or the account is deactivated.
+    403 Forbidden: An untrusted browser origin presented the refresh cookie.
 
 **Request body** (`application/json`): `RefreshRequest` or `null`
 
@@ -577,6 +582,71 @@ Raises:
 | Status | Body |
 |---|---|
 | `202` | `DocumentResponse` |
+| `422` | `HTTPValidationError` |
+
+---
+
+## Document Q&A
+
+### `POST /api/v1/documents/{document_id}/ask`
+
+**Ask**
+
+| Parameter | In | Required | Type | Description |
+|---|---|:-:|---|---|
+| `document_id` | path | yes | `integer` |  |
+| `X-Workspace-Id` | header | no | `integer` or `null` |  |
+
+**Request body** (`application/json`): `QuestionRequest`
+
+| Status | Body |
+|---|---|
+| `200` | `AnswerResponse` |
+| `422` | `HTTPValidationError` |
+
+### `POST /api/v1/documents/{document_id}/index-visual`
+
+**Index Visual**
+
+Opt into local CLIP (first call downloads model weights); no page leaves the server.
+
+| Parameter | In | Required | Type | Description |
+|---|---|:-:|---|---|
+| `document_id` | path | yes | `integer` |  |
+| `X-Workspace-Id` | header | no | `integer` or `null` |  |
+
+| Status | Body |
+|---|---|
+| `200` | `RetrievalStatus` |
+| `422` | `HTTPValidationError` |
+
+### `GET /api/v1/documents/{document_id}/pages/{page_number}`
+
+**Page Preview**
+
+| Parameter | In | Required | Type | Description |
+|---|---|:-:|---|---|
+| `document_id` | path | yes | `integer` |  |
+| `page_number` | path | yes | `integer` |  |
+| `X-Workspace-Id` | header | no | `integer` or `null` |  |
+
+| Status | Body |
+|---|---|
+| `200` | — |
+| `422` | `HTTPValidationError` |
+
+### `GET /api/v1/documents/{document_id}/retrieval`
+
+**Retrieval Status**
+
+| Parameter | In | Required | Type | Description |
+|---|---|:-:|---|---|
+| `document_id` | path | yes | `integer` |  |
+| `X-Workspace-Id` | header | no | `integer` or `null` |  |
+
+| Status | Body |
+|---|---|
+| `200` | `RetrievalStatus` |
 | `422` | `HTTPValidationError` |
 
 ---
@@ -1112,7 +1182,8 @@ Change a member's role, linked client, display name or active flag.
 
 Raises:
     404 Not Found: Unknown user or a user in another manager's workspace.
-    403 Forbidden: Role not assignable, or changing your own role / deactivating yourself.
+    403 Forbidden: Role not assignable, changing your own role / deactivating yourself,
+        or changing your own password without the password-change endpoint.
     422 Unprocessable Entity: ``client`` role without a client record.
 
 | Parameter | In | Required | Type | Description |
@@ -1162,7 +1233,18 @@ whose database is gone instead of serving 500s from it.
 
 ## Schemas
 
-66 models. Field types are the ones the API validates against.
+70 models. Field types are the ones the API validates against.
+
+### `AnswerResponse`
+
+| Field | Type | Required |
+|---|---|:-:|
+| `answer` | `string` | yes |
+| `mode` | `string` | yes |
+| `method` | `string` | yes |
+| `citations` | list of `Citation` | no |
+| `warnings` | list of `string` | no |
+| `abstained` | `boolean` | no |
 
 ### `AuditEventResponse`
 
@@ -1208,6 +1290,17 @@ Result of verifying the audit trail's hash chain.
 | Field | Type | Required |
 |---|---|:-:|
 | `file` | `string` | yes |
+
+### `Citation`
+
+| Field | Type | Required |
+|---|---|:-:|
+| `id` | `string` | yes |
+| `page_number` | `integer` | yes |
+| `region` | list of `number` or `null` | no |
+| `text` | `string` | yes |
+| `source` | `string` | yes |
+| `score` | `number` | yes |
 
 ### `ClientCreateRequest`
 
@@ -1902,6 +1995,15 @@ One of the two extraction pipelines and whether this server can run it.
 | `data_leaves_server` | `boolean` | yes |
 | `description` | `string` | yes |
 
+### `QuestionRequest`
+
+| Field | Type | Required |
+|---|---|:-:|
+| `question` | `string` | yes |
+| `mode` | `string` | no |
+| `use_model` | `boolean` | no |
+| `page_number` | `integer` or `null` | no |
+
 ### `RefreshRequest`
 
 Optional payload for POST /api/v1/auth/refresh.
@@ -1918,6 +2020,17 @@ Payload for POST /api/v1/auth/reset-password.
 |---|---|:-:|
 | `token` | `string` | yes |
 | `new_password` | `string` | yes |
+
+### `RetrievalStatus`
+
+| Field | Type | Required |
+|---|---|:-:|
+| `indexed` | `boolean` | yes |
+| `pages` | `integer` | yes |
+| `text_embedding` | `string` | yes |
+| `visual_embedding` | `string` or `null` | yes |
+| `model_available` | `boolean` | yes |
+| `warnings` | list of `string` | no |
 
 ### `ShipToDetails`
 

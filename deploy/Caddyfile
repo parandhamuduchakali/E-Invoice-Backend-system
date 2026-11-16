@@ -30,6 +30,12 @@
 	@metrics path /metrics
 	respond @metrics 404
 
+	# Reject oversized bodies before multipart parsing/spooling. The application
+	# enforces its smaller configured file limit as a second check.
+	request_body {
+		max_size 25MB
+	}
+
 	reverse_proxy api:8000 {
 		# Surface the API's own readiness as the proxy's health signal.
 		health_uri /ready

@@ -189,7 +189,8 @@ async def update_user(
 
     Raises:
         404 Not Found: Unknown user or a user in another manager's workspace.
-        403 Forbidden: Role not assignable, or changing your own role / deactivating yourself.
+        403 Forbidden: Role not assignable, changing your own role / deactivating yourself,
+            or changing your own password without the password-change endpoint.
         422 Unprocessable Entity: ``client`` role without a client record.
     """
     before = await user_service.get_member(db, current_user, user_id)

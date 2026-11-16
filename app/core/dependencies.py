@@ -14,7 +14,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import decode_access_token
+from app.core.security import decode_access_token, token_user_id
 from app.database import get_db
 from app.exceptions import AuthenticationError, InvalidTokenError
 from app.models.user import User
@@ -50,7 +50,7 @@ async def get_current_user(
         raise AuthenticationError("Token is missing the 'sub' claim.")
 
     try:
-        result = await db.execute(select(User).where(User.email == email))
+        result = await db.execute(select(User).where(User.id == token_user_id(payload)))
         user: User | None = result.scalar_one_or_none()
     except Exception:
         logger.exception("Database error while resolving current user.")

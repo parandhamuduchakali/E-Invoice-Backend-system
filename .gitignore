@@ -214,6 +214,7 @@ cython_debug/
 tempCodeRunnerFile.py
 
 # Ruff stuff:
+.qa-verification/
 .ruff_cache/
 
 # PyPI configuration file

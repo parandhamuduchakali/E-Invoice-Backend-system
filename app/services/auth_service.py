@@ -19,6 +19,7 @@ from app.core.security import (
     create_refresh_token,
     decode_refresh_token,
     hash_password,
+    token_user_id,
     verify_password,
 )
 from app.exceptions import (
@@ -26,6 +27,7 @@ from app.exceptions import (
     ConflictError,
     InvalidTokenError,
     PermissionDeniedError,
+    ServiceUnavailableError,
 )
 from app.models.audit import AuditAction
 from app.models.revoked_token import RevokedRefreshToken
@@ -60,6 +62,7 @@ async def register_user(
 
     # Self-registration creates a workspace owner. The very first account on
     # an empty system becomes the platform admin so someone can manage users.
+    await _serialize_registration(db)
     existing = (await db.execute(select(func.count(User.id)))).scalar_one()
     if existing and not get_settings().allow_self_registration:
         raise PermissionDeniedError(
@@ -85,6 +88,28 @@ async def register_user(
 
     logger.info("User id=%d registered successfully.", user.id)
     return UserResponse.model_validate(user)
+
+
+async def _serialize_registration(db: AsyncSession) -> None:
+    """Make bootstrap election atomic across processes, including an empty DB.
+
+    Locking a selected user cannot protect the first registration: there is no
+    user row yet. SQLite's write lock and PostgreSQL's transaction advisory lock
+    both survive until the registration commits or rolls back.
+    """
+    dialect = db.get_bind().dialect.name
+    if dialect == "sqlite":
+        await db.execute(
+            update(User).where(User.id == -1)
+            .values(token_version=User.token_version)
+            .execution_options(autoflush=False, synchronize_session=False)
+        )
+    elif dialect == "postgresql":
+        acquired = (await db.execute(select(func.pg_try_advisory_xact_lock(1162432086)))).scalar_one()
+        if not acquired:
+            raise ServiceUnavailableError("Another registration is in progress. Please retry.")
+    else:
+        raise ServiceUnavailableError("Registration is unavailable for this database backend.")
 
 
 async def login_user(
@@ -153,10 +178,17 @@ async def complete_mfa_login(db: AsyncSession, mfa_token: str, code: str) -> tup
         InvalidTokenError: The challenge token is missing, wrong, or expired.
         AuthenticationError: Wrong code, replayed code, or account deactivated.
     """
-    email = mfa_service.email_from_challenge(mfa_token)
-    user = await load_user(db, email)
+    challenge = mfa_service.decode_challenge(mfa_token)
+    user = (
+        await db.execute(select(User).where(User.id == token_user_id(challenge)))
+    ).scalar_one_or_none()
     if user is None or not user.is_active:
         raise AuthenticationError("Account not found or deactivated.")
+    await mfa_service.lock_user(db, user)
+    if not user.is_active:
+        raise AuthenticationError("Account not found or deactivated.")
+    if challenge.get("ver") != (user.token_version or 0):
+        raise InvalidTokenError("This sign-in challenge was revoked. Please sign in again.")
     if not user.mfa_enabled:
         # Enrolment was undone between the two steps; the password alone is
         # no longer enough to have proven anything current. Start over.
@@ -179,7 +211,7 @@ async def load_user(db: AsyncSession, email: str) -> User | None:
 def issue_tokens(user: User) -> TokenResponse:
     # ``ver`` ties the tokens to the user's current token_version; a password
     # reset bumps it, which revokes every token issued before.
-    claims = {"ver": user.token_version or 0}
+    claims = {"ver": user.token_version or 0, "uid": user.id}
     access, expires_in = create_access_token(subject=user.email, extra_claims=claims)
     refresh, refresh_expires_in = create_refresh_token(subject=user.email, extra_claims=claims)
     return TokenResponse(
@@ -201,7 +233,9 @@ async def refresh_tokens(db: AsyncSession, refresh_token: str) -> TokenResponse:
     email = payload.get("sub")
     if not email:
         raise InvalidTokenError("Refresh token is missing the 'sub' claim.")
-    user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    user = (
+        await db.execute(select(User).where(User.id == token_user_id(payload)))
+    ).scalar_one_or_none()
     if user is None or not user.is_active:
         raise AuthenticationError("Account not found or deactivated.")
     if payload.get("ver", 0) != (user.token_version or 0):
@@ -294,7 +328,11 @@ async def revoke_refresh_token(db: AsyncSession, refresh_token: str) -> User | N
         payload = decode_refresh_token(refresh_token)
     except InvalidTokenError:
         return None
-    user = await load_user(db, str(payload.get("sub") or ""))
+    try:
+        user_id = token_user_id(payload)
+    except InvalidTokenError:
+        return None
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     jti = payload.get("jti")
     if user is None or not jti:
         return user

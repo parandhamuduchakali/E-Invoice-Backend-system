@@ -11,6 +11,16 @@ connect in one of two ways, described in [Connecting the frontend](#connecting-t
 
 ## Features
 
+See [Production hardening](docs/production-hardening.md) for the current security
+fixes, verification evidence, session migration and production deployment limits.
+
+See [API verification and Logfire](docs/api-verification.md) for the latest
+auth checks, fixes, telemetry setup and remaining email/IRP configuration limits.
+
+Document Q&A, visual search and the measured extraction results are described in
+[Document Q&A](docs/document-qa.md). Select a processed upload in **Documents**
+to ask questions and inspect page/region source evidence.
+
 - **Authentication** — JWT access token in the body, refresh token in an `HttpOnly` cookie (register, login, refresh, logout, `/me`); login attempts are rate limited
 - **Audit trail** — append-only record of every invoice, client, user and sign-in event, with before/after values and CSV export
 - **IRP submission** — files the INV-01 with the Invoice Registration Portal, stores the IRN, acknowledgement and signed QR, and cancels within the portal's 24-hour window; runs against an in-process simulator until you have GSP credentials
@@ -520,7 +530,7 @@ truth:
 
 ```bash
 python -m app.eval                       # score every golden document
-python -m app.eval --fail-under 0.90     # gate a build on it
+python -m app.eval --fail-under 0.99     # gate a build on it
 python -m app.eval --record --profile accurate --dpi 300   # re-run the real engine first
 ```
 

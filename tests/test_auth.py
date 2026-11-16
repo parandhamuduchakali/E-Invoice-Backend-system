@@ -96,3 +96,20 @@ async def test_get_me_unauthenticated(client: AsyncClient) -> None:
     """GET /me without a token should return 401."""
     response = await client.get(ME_URL)
     assert response.status_code == 401
+
+
+async def test_logout_without_a_session_still_clears_the_cookie(client: AsyncClient) -> None:
+    """An expired/missing session must not stop a browser from signing out."""
+    response = await client.post("/api/v1/auth/logout")
+    assert response.status_code == 204
+    assert "max-age=0" in response.headers["set-cookie"].lower()
+    assert (await client.post("/api/v1/auth/refresh")).status_code == 401
+
+
+async def test_logout_can_be_repeated(client: AsyncClient) -> None:
+    await client.post(REGISTER_URL, json=VALID_USER)
+    await client.post(LOGIN_URL, json={"email": VALID_USER["email"], "password": VALID_USER["password"]})
+
+    assert (await client.post("/api/v1/auth/logout")).status_code == 204
+    assert (await client.post("/api/v1/auth/logout")).status_code == 204
+    assert (await client.post("/api/v1/auth/refresh")).status_code == 401

@@ -1,0 +1,3 @@
+# Optional local image/text semantic embeddings. Core text/table Q&A needs none of these.
+sentence-transformers==6.1.0
+Pillow==13.0.0

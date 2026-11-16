@@ -95,7 +95,11 @@ def is_workspace_owner(user: User) -> bool:
 
 def scoped_client_id(user: User) -> int | None:
     """For ``client`` users: the only client id they may see; None otherwise."""
-    return user.client_id if user.role == UserRole.CLIENT else None
+    if user.role == UserRole.CLIENT:
+        if user.client_id is None:
+            raise PermissionDeniedError("This client account is not linked to a client record.")
+        return user.client_id
+    return None
 
 
 WORKSPACE_HEADER = "X-Workspace-Id"

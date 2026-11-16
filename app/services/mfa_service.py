@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -35,6 +36,21 @@ logger = logging.getLogger(__name__)
 
 #: How long a login has to complete its second step.
 CHALLENGE_SECONDS = 300
+
+
+async def lock_user(db: AsyncSession, user: User) -> None:
+    """Serialize factor mutations and reload replay state inside that lock.
+
+    A no-op UPDATE takes a row lock on PostgreSQL and a write lock on SQLite,
+    where SELECT FOR UPDATE has no effect. The lock lasts until the request
+    commits or rolls back, so two requests cannot consume the same code.
+    """
+    await db.execute(
+        update(User).where(User.id == user.id)
+        .values(mfa_last_step=User.mfa_last_step)
+        .execution_options(autoflush=False, synchronize_session=False)
+    )
+    await db.refresh(user)
 
 
 def begin_enrolment(user: User) -> tuple[str, str]:
@@ -153,7 +169,7 @@ def issue_challenge(user: User) -> tuple[str, int]:
     settings = get_settings()
     from datetime import UTC, datetime, timedelta
 
-    from jose import jwt
+    import jwt
 
     payload: dict[str, Any] = {
         "sub": user.email,
@@ -161,6 +177,7 @@ def issue_challenge(user: User) -> tuple[str, int]:
         "iat": datetime.now(UTC),
         "type": "mfa",
         "ver": user.token_version or 0,
+        "uid": user.id,
     }
     return jwt.encode(payload, settings.secret_key, algorithm=settings.algorithm), CHALLENGE_SECONDS
 
@@ -171,11 +188,16 @@ def email_from_challenge(token: str) -> str:
     Raises:
         InvalidTokenError: Not an ``mfa`` token, or expired.
     """
-    payload = decode_token(token, "mfa")
+    payload = decode_challenge(token)
     email = payload.get("sub")
     if not email:
         raise AuthenticationError("Challenge token is missing the account.")
     return str(email)
+
+
+def decode_challenge(token: str) -> dict[str, Any]:
+    """Validate the challenge while retaining the account and session binding."""
+    return decode_token(token, "mfa")
 
 
 async def complete_challenge(db: AsyncSession, user: User, code: str) -> str:

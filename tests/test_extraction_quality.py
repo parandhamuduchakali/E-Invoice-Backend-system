@@ -27,7 +27,7 @@ from app.services import ocr_service
 # The extractor scores 1.00 on the reference document today. The gate sits a
 # little below so an unrelated rounding change cannot fail a build, while any
 # real regression (a dropped field, a broken regex) lands well under it.
-MIN_MACRO_F1 = 0.90
+MIN_MACRO_F1 = 0.99
 
 # Fields an invoice cannot be filed without: these are checked individually,
 # because a high average must not be able to hide one of them going missing.

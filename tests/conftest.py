@@ -15,6 +15,8 @@ from collections.abc import AsyncGenerator
 # non-default OCR backend from .env; environment variables override .env.
 os.environ["LOG_FILE"] = ""
 os.environ["LOG_LEVEL"] = "WARNING"
+os.environ["LOGFIRE_ENABLED"] = "false"
+os.environ["LOGFIRE_SEND_TO_LOGFIRE"] = "false"
 os.environ["OCR_BACKEND"] = "paddle"
 os.environ["FRONTEND_DIST"] = ""
 os.environ["UPLOAD_DIR"] = tempfile.mkdtemp(prefix="einvoice-test-uploads-")

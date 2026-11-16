@@ -11,7 +11,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import bcrypt
-from jose import JWTError, jwt
+import jwt
+from jwt.exceptions import InvalidTokenError as JWTError
 
 from app.config import get_settings
 from app.exceptions import InvalidTokenError
@@ -29,7 +30,12 @@ def hash_password(plaintext: str) -> str:
 
 def verify_password(plaintext: str, hashed: str) -> bool:
     """Returns True if plaintext matches the stored bcrypt hash."""
-    return bcrypt.checkpw(plaintext.encode("utf-8"), hashed.encode("utf-8"))
+    try:
+        return bcrypt.checkpw(plaintext.encode("utf-8"), hashed.encode("utf-8"))
+    except ValueError:
+        # bcrypt rejects overlong input and malformed hashes. Neither is a
+        # server error or a reason to accept a truncated password.
+        return False
 
 
 # ── JWT helpers ────────────────────────────────────────────────────────────
@@ -101,7 +107,10 @@ def decode_token(token: str, expected_type: str) -> dict[str, Any]:
     """
     settings = get_settings()
     try:
-        payload = jwt.decode(token, settings.secret_key, algorithms=[settings.algorithm])
+        payload = jwt.decode(
+            token, settings.secret_key, algorithms=[settings.algorithm],
+            options={"require": ["exp", "iat", "sub"]},
+        )
     except JWTError as exc:
         logger.warning("JWT decode failed: %s", exc)
         raise InvalidTokenError("Token is invalid or has expired.") from exc
@@ -109,6 +118,14 @@ def decode_token(token: str, expected_type: str) -> dict[str, Any]:
     if payload.get("type") != expected_type:
         raise InvalidTokenError(f"Token type is not '{expected_type}'.")
     return payload
+
+
+def token_user_id(payload: dict[str, Any]) -> int:
+    """Immutable account binding; email-only legacy sessions must sign in again."""
+    user_id = payload.get("uid")
+    if type(user_id) is not int or user_id < 1:
+        raise InvalidTokenError("Token predates account identity binding. Please sign in again.")
+    return user_id
 
 
 def decode_access_token(token: str) -> dict[str, Any]:

@@ -70,7 +70,7 @@ async def test_logout_revokes_the_token_not_just_the_cookie(client: AsyncClient)
 
 async def test_a_token_without_a_jti_is_refused(client: AsyncClient) -> None:
     """Tokens minted before rotation existed cannot be tracked, so they are out."""
-    from jose import jwt
+    import jwt
 
     from app.core.security import create_refresh_token
 

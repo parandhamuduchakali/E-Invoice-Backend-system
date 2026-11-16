@@ -7,12 +7,16 @@ Field docstrings reference the matching key in the GST e-invoice JSON schema
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 from app.core import gst
 from app.models.invoice import STATUS_TRANSITIONS, DocumentType, InvoiceStatus, SupplyType
 from app.schemas.gst import DispatchDetails, ShipToDetails, optional_state_code
+
+MAX_MONEY = 9_999_999_999_999.99  # Numeric(15, 2)
+MAX_QUANTITY = 999_999_999_999.999  # Numeric(15, 3)
 
 # ── Line Item Schemas ──────────────────────────────────────────────────────
 
@@ -33,13 +37,15 @@ class LineItemRequest(BaseModel):
             invoice-level ``tax_rate`` is used.
     """
 
+    model_config = {"allow_inf_nan": False}
+
     description: str = Field(min_length=1, max_length=gst.MAX_ITEM_DESCRIPTION_LENGTH)
     hsn_code: str | None = None
     is_service: bool = False
     unit: str | None = Field(default=None, min_length=1, max_length=8)
-    quantity: float = Field(gt=0)
-    unit_price: float = Field(ge=0)
-    discount: float = Field(default=0.0, ge=0)
+    quantity: float = Field(gt=0, le=MAX_QUANTITY)
+    unit_price: float = Field(ge=0, le=MAX_MONEY)
+    discount: float = Field(default=0.0, ge=0, le=MAX_MONEY)
     gst_rate: float | None = Field(default=None, ge=0, le=100)
 
     @field_validator("hsn_code")
@@ -56,7 +62,15 @@ class LineItemRequest(BaseModel):
 
     @model_validator(mode="after")
     def _discount_within_amount(self) -> LineItemRequest:
-        if self.discount > round(self.quantity * self.unit_price, 2):
+        # Compare exactly what the service will persist, including half-up
+        # rounding of unit price and quantity before calculating gross.
+        quantity = Decimal(str(self.quantity)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        price = Decimal(str(self.unit_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        discount = Decimal(str(self.discount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        amount = (quantity * price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if quantity <= 0:
+            raise ValueError("Line item quantity must be at least 0.001 after rounding.")
+        if discount > amount:
             raise ValueError("Line item discount cannot exceed quantity × unit_price.")
         return self
 
@@ -106,6 +120,8 @@ class LineItemResponse(BaseModel):
 
 class _InvoiceGstFieldsMixin(BaseModel):
     """Validators shared by create and update payloads."""
+
+    model_config = {"allow_inf_nan": False}
 
     @field_validator("place_of_supply", check_fields=False)
     @classmethod
@@ -164,7 +180,7 @@ class InvoiceCreateRequest(_InvoiceGstFieldsMixin):
     dispatch_from: DispatchDetails | None = None
     ship_to: ShipToDetails | None = None
     tax_rate: float = Field(default=0.0, ge=0, le=100)
-    discount: float = Field(default=0.0, ge=0)
+    discount: float = Field(default=0.0, ge=0, le=MAX_MONEY)
     notes: str | None = Field(default=None, max_length=2000)
     terms: str | None = Field(default=None, max_length=2000)
     line_items: list[LineItemRequest] = Field(min_length=1, max_length=gst.MAX_LINE_ITEMS)
@@ -217,7 +233,7 @@ class InvoiceUpdateRequest(_InvoiceGstFieldsMixin):
     dispatch_from: DispatchDetails | None = None
     ship_to: ShipToDetails | None = None
     tax_rate: float | None = Field(default=None, ge=0, le=100)
-    discount: float | None = Field(default=None, ge=0)
+    discount: float | None = Field(default=None, ge=0, le=MAX_MONEY)
     notes: str | None = Field(default=None, max_length=2000)
     terms: str | None = Field(default=None, max_length=2000)
     line_items: list[LineItemRequest] | None = Field(

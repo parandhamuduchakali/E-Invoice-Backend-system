@@ -19,14 +19,18 @@ imported (and the rest of the API served) without them.
 from __future__ import annotations
 
 import logging
+import math
 import re
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from inspect import signature
+from io import BytesIO
 from typing import TYPE_CHECKING, Any
 
 from app.core import gst
 from app.core.ocr_engine import OcrEngine, OcrLine
-from app.exceptions import BadRequestError, PayloadTooLargeError
+from app.exceptions import BadRequestError, PayloadTooLargeError, ServiceUnavailableError
 from app.services.document_classifier import KIND_LABELS, Classification, classify
 from app.services.invoice_fields import StructuredInvoice, extract_structured
 
@@ -38,6 +42,25 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 PDF_MAGIC = b"%PDF"
+
+# Compressed upload size does not bound decoded image memory. Check geometry
+# before allocating native OpenCV / MuPDF pixel buffers.
+MAX_PAGE_PIXELS = 25_000_000
+MAX_DOCUMENT_PIXELS = 100_000_000
+MAX_OCR_PAGE_LINES = 4000
+MAX_OCR_TEXT_CHARS = 2_000_000
+MAX_TABLE_COMPARISONS = 5_000_000
+
+
+def check_image_dimensions(width: int, height: int) -> int:
+    if width < 1 or height < 1:
+        raise BadRequestError("The document has invalid page dimensions.")
+    pixels = width * height
+    if pixels > MAX_PAGE_PIXELS:
+        raise PayloadTooLargeError(
+            f"A rendered page exceeds the {MAX_PAGE_PIXELS:,} pixel limit. Reduce image size or PDF DPI."
+        )
+    return pixels
 
 # Formats the pipeline can actually read, keyed by the leading bytes that
 # identify them.  Uploads are matched against this rather than against the
@@ -137,13 +160,36 @@ def is_pdf(data: bytes) -> bool:
     return data[:4] == PDF_MAGIC
 
 
+def _check_page_count(page_count: int, max_pages: int) -> None:
+    if max_pages < 1:
+        raise BadRequestError("The page limit must be positive.")
+    if page_count > max_pages:
+        raise PayloadTooLargeError(
+            f"The PDF contains {page_count} pages and exceeds the {max_pages} page limit. Split the document before uploading."
+        )
+
+
+def check_pdf_page_count(pdf_bytes: bytes, max_pages: int) -> None:
+    """Reject oversized PDFs before raster allocation or a whole-document upload."""
+    import pymupdf
+
+    try:
+        document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as exc:
+        raise BadRequestError("The uploaded file is not a readable PDF.") from exc
+    with document:
+        if document.is_encrypted and not document.authenticate(""):
+            raise BadRequestError("The PDF is password protected.")
+        _check_page_count(len(document), max_pages)
+
+
 def pdf_to_images(pdf_bytes: bytes, dpi: int = 200, max_pages: int = 20) -> list[np.ndarray]:
     """Rasterises each page of a PDF into a BGR ``uint8`` array.
 
     Args:
         pdf_bytes: Raw PDF content.
         dpi: Render resolution. 200 is a good OCR trade-off; 300 for small print.
-        max_pages: Stop after this many pages.
+        max_pages: Reject PDFs containing more than this many pages.
 
     Returns:
         One array per page, in page order.
@@ -166,10 +212,20 @@ def pdf_to_images(pdf_bytes: bytes, dpi: int = 200, max_pages: int = 20) -> list
     with document:
         if document.is_encrypted and not document.authenticate(""):
             raise BadRequestError("The PDF is password protected.")
-        for index, page in enumerate(document):
-            if index >= max_pages:
-                logger.info("PDF has more than %d pages; extra pages skipped.", max_pages)
-                break
+        _check_page_count(len(document), max_pages)
+        total_pixels = 0
+        for index in range(len(document)):
+            rect = document[index].rect
+            if not all(math.isfinite(v) for v in (rect.width, rect.height)):
+                raise BadRequestError("The PDF has invalid page dimensions.")
+            total_pixels += check_image_dimensions(
+                math.ceil(rect.width * zoom), math.ceil(rect.height * zoom)
+            )
+            if total_pixels > MAX_DOCUMENT_PIXELS:
+                raise PayloadTooLargeError(
+                    f"The rendered document exceeds the {MAX_DOCUMENT_PIXELS:,} pixel limit. Reduce PDF DPI or page count."
+                )
+        for page in document:
             pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=pymupdf.csRGB)
             rgb = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
                 pixmap.height, pixmap.width, pixmap.n
@@ -184,9 +240,8 @@ def pdf_text_layer(pdf_bytes: bytes, max_pages: int = 20) -> list[str]:
 
     texts: list[str] = []
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:
-        for index, page in enumerate(document):
-            if index >= max_pages:
-                break
+        _check_page_count(len(document), max_pages)
+        for page in document:
             texts.append(page.get_text("text").strip())
     return texts
 
@@ -199,11 +254,28 @@ def decode_image(data: bytes) -> np.ndarray:
     """
     import cv2
     import numpy as np
+    from PIL import Image, UnidentifiedImageError
+
+    # Image.open reads the header lazily. Do this before imdecode, which would
+    # otherwise allocate a potentially enormous image from a tiny upload.
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data)) as header:
+                check_image_dimensions(*header.size)
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise PayloadTooLargeError("The image exceeds the decoded pixel limit.") from exc
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise BadRequestError("The uploaded file is not a supported image (PNG, JPEG, TIFF, BMP, WebP).") from exc
 
     array = np.frombuffer(data, dtype=np.uint8)
-    image = cv2.imdecode(array, cv2.IMREAD_COLOR)
+    try:
+        image = cv2.imdecode(array, cv2.IMREAD_COLOR)
+    except cv2.error as exc:
+        raise BadRequestError("The uploaded file is not a readable image.") from exc
     if image is None:
         raise BadRequestError("The uploaded file is not a supported image (PNG, JPEG, TIFF, BMP, WebP).")
+    check_image_dimensions(image.shape[1], image.shape[0])
     return image
 
 
@@ -326,14 +398,21 @@ def parse_with_document_parser(data: bytes, filename: str, parser: Any, max_page
     can be rebuilt; one that returns only text (LlamaParse) yields lines with
     confidence 1.0 and no boxes.
     """
-    # A parser that can limit its own work is told the limit; the slice still
-    # applies, because not every parser honours it.
+    if is_pdf(data):
+        check_pdf_page_count(data, max_pages)
+    # Tell providers the limit as well, but never turn excess output into a
+    # successful partial document by slicing off pages.
     try:
-        parsed_pages = parser.parse_document(data, filename, max_pages)
+        signature(parser.parse_document).bind(data, filename, max_pages)
     except TypeError:
         parsed_pages = parser.parse_document(data, filename)
+    else:
+        # Do not catch a TypeError raised *inside* a provider call and send the
+        # entire document a second time as if it were an argument mismatch.
+        parsed_pages = parser.parse_document(data, filename, max_pages)
+    _check_page_count(len(parsed_pages), max_pages)
     pages: list[OcrPage] = []
-    for parsed in parsed_pages[:max_pages]:
+    for parsed in parsed_pages:
         if getattr(parsed, "lines", None):
             lines = list(parsed.lines)
         else:
@@ -341,12 +420,27 @@ def parse_with_document_parser(data: bytes, filename: str, parser: Any, max_page
         width, height = getattr(parsed, "width", 0), getattr(parsed, "height", 0)
         pages.append(OcrPage(parsed.page_number, width, height, 0.0, lines))
         logger.info("%s page %d: %d lines.", parser.name, parsed.page_number, len(lines))
-    return OcrDocument(
+    return validate_ocr_result(OcrDocument(
         filename=filename,
         source_type="pdf" if is_pdf(data) else "image",
         engine=parser.name,
         pages=pages,
-    )
+    ))
+
+
+def validate_ocr_result(document: OcrDocument) -> OcrDocument:
+    """Bound downstream parsing/index work before constructing text or SQL JSON."""
+    text_chars = 0
+    for expected, page in enumerate(document.pages, 1):
+        if page.page_number != expected:
+            raise ServiceUnavailableError("OCR returned invalid source page numbers.")
+        if len(page.lines) > MAX_OCR_PAGE_LINES:
+            raise PayloadTooLargeError("A page contains too many OCR lines. Split the document.")
+        for line in page.lines:
+            text_chars += len(line.text)
+            if text_chars > MAX_OCR_TEXT_CHARS:
+                raise PayloadTooLargeError("The extracted document text exceeds the processing limit.")
+    return document
 
 
 def extract_document(
@@ -369,7 +463,7 @@ def extract_document(
             (PaddleOCR) or a whole-document parser exposing ``parse_document``
             (LlamaParse). The latter bypasses rasterisation and preprocessing.
         dpi: PDF render resolution.
-        max_pages: Maximum PDF pages to process.
+        max_pages: Maximum accepted PDF page count; longer PDFs are rejected.
         max_mb: Maximum accepted upload size.
         options: OpenCV preprocessing switches.
         use_text_layer: For PDFs that already contain selectable text, use it
@@ -383,7 +477,13 @@ def extract_document(
         BadRequestError: When the bytes are neither a PDF nor a decodable image.
     """
     _check_size(data, max_mb)
+    if sniff_content_type(data) is None:
+        raise BadRequestError("The uploaded file is not a PDF or a supported image.")
+    if not 72 <= dpi <= 600 or max_pages < 1 or max_mb < 1:
+        raise BadRequestError("Invalid OCR resource limits.")
     opts = options or PreprocessOptions()
+    if is_pdf(data):
+        check_pdf_page_count(data, max_pages)
 
     if hasattr(engine, "parse_document"):
         return parse_with_document_parser(data, filename, engine, max_pages)
@@ -405,11 +505,11 @@ def extract_document(
                 pages.extend(
                     _renumber(ocr_images([image], engine, opts), number)
                 )
-        return OcrDocument(filename=filename, source_type="pdf", engine=engine.name, pages=pages)
+        return validate_ocr_result(OcrDocument(filename=filename, source_type="pdf", engine=engine.name, pages=pages))
 
     image = decode_image(data)
     pages = ocr_images([image], engine, opts)
-    return OcrDocument(filename=filename, source_type="image", engine=engine.name, pages=pages)
+    return validate_ocr_result(OcrDocument(filename=filename, source_type="image", engine=engine.name, pages=pages))
 
 
 def _renumber(pages: list[OcrPage], start: int) -> list[OcrPage]:
@@ -524,6 +624,8 @@ def reconstruct_cells(page: OcrPage, iou_threshold: float = _GRID_IOU) -> list[l
     positioned = [(line, box) for line, box in entries if box is not None]
     if len(positioned) < _MIN_TABLE_LINES:
         return []
+    if len(positioned) > 1000:
+        raise PayloadTooLargeError("The OCR page has too many positioned lines for table reconstruction.")
 
     width = float(page.width) or max(box[2] for _, box in positioned)
     height = float(page.height) or max(box[3] for _, box in positioned)
@@ -557,6 +659,8 @@ def reconstruct_cells(page: OcrPage, iou_threshold: float = _GRID_IOU) -> list[l
     )
     if not rows or not columns:
         return []
+    if len(rows) * len(columns) * len(positioned) > MAX_TABLE_COMPARISONS:
+        raise PayloadTooLargeError("The OCR page is too complex for safe table reconstruction.")
 
     grid: list[list[Cell]] = []
     for row in rows:

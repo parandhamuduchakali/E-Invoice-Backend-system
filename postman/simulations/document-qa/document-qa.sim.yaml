@@ -1,0 +1,6 @@
+simulation: document-qa
+routing: path
+mocks:
+  - name: Azure chat completions
+    routeKey: azure
+    path: postman/mocks/azure-qa

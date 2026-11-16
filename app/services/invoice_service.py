@@ -11,10 +11,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import event, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 _ZERO = Decimal("0.00")
 _HUNDRED = Decimal("100")
+_MAX_MONEY = Decimal("9999999999999.99")
 
 _IMMUTABLE_STATUSES = {InvoiceStatus.PAID, InvoiceStatus.CANCELLED}
 
@@ -86,7 +87,15 @@ def quantise(value: Decimal, places: str = "0.01") -> Decimal:
     the *even* neighbour; a printed invoice and the frontend's live preview
     both round half away from zero, so the three would disagree by a paisa.
     """
-    return value.quantize(Decimal(places), rounding=ROUND_HALF_UP)
+    if not value.is_finite():
+        raise BusinessRuleError("Invoice quantities and amounts must be finite numbers.")
+    try:
+        result = value.quantize(Decimal(places), rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise BusinessRuleError("An invoice amount exceeds the supported numeric range.") from exc
+    if places == "0.01" and abs(result) > _MAX_MONEY:
+        raise BusinessRuleError("An invoice amount exceeds the supported numeric range.")
+    return result
 
 
 def price_item(
@@ -114,6 +123,8 @@ def price_item(
     qty = quantity if isinstance(quantity, Decimal) else Decimal(str(quantity))
     amount = quantise(qty * to_money(unit_price))
     taxable = amount - to_money(discount)
+    if taxable < 0:
+        raise BusinessRuleError("Line item discount cannot exceed the rounded gross amount.")
     tax = quantise(taxable * Decimal(str(rate)) / _HUNDRED)
 
     if intra_state:
@@ -191,6 +202,8 @@ def recompute_invoice(invoice: Invoice, seller: User, client: Client) -> None:
     invoice.sgst_amount = quantise(sgst)
     invoice.tax_amount = quantise(igst + cgst + sgst)
     invoice.discount = to_money(invoice.discount)
+    if invoice.discount > taxable_total + invoice.tax_amount:
+        raise BusinessRuleError("Invoice discount cannot exceed the total including tax.")
     invoice.total = quantise(taxable_total + invoice.tax_amount - invoice.discount)
 
 
@@ -357,6 +370,27 @@ def reset_overdue_cache() -> None:
     _overdue_swept.clear()
 
 
+def _cache_committed_sweeps(session: Any) -> None:
+    if not session.in_nested_transaction():
+        _overdue_swept.update(session.info.pop("overdue_sweeps", {}))
+
+
+def _discard_rolled_back_sweeps(session: Any) -> None:
+    if not session.in_nested_transaction():
+        session.info.pop("overdue_sweeps", None)
+
+
+def _schedule_sweep_cache(db: AsyncSession, owner_id: int, today: str) -> None:
+    # The UPDATE and its audit can still roll back later in the request. Only
+    # publish the daily cache entry after the enclosing transaction commits.
+    session = db.sync_session
+    if not session.info.get("overdue_cache_hooks"):
+        event.listen(session, "after_commit", _cache_committed_sweeps)
+        event.listen(session, "after_rollback", _discard_rolled_back_sweeps)
+        session.info["overdue_cache_hooks"] = True
+    session.info.setdefault("overdue_sweeps", {})[owner_id] = today
+
+
 async def refresh_overdue(db: AsyncSession, owner_id: int, force: bool = False) -> int:
     """Marks ``sent`` invoices whose due date has passed as ``overdue``.
 
@@ -379,9 +413,11 @@ async def refresh_overdue(db: AsyncSession, owner_id: int, force: bool = False) 
         The number of invoices moved to ``overdue``.
     """
     today = date.today().isoformat()
-    if not force and _overdue_swept.get(owner_id) == today:
+    if not force and (
+        _overdue_swept.get(owner_id) == today
+        or db.info.get("overdue_sweeps", {}).get(owner_id) == today
+    ):
         return 0
-    _overdue_swept[owner_id] = today
     result = await db.execute(
         update(Invoice)
         .where(Invoice.owner_id == owner_id, Invoice.status == InvoiceStatus.SENT, Invoice.due_date < today)
@@ -403,6 +439,7 @@ async def refresh_overdue(db: AsyncSession, owner_id: int, force: bool = False) 
             actor_email="system",
             changes=audit_service.context(count=changed, on=today),
         )
+    _schedule_sweep_cache(db, owner_id, today)
     return changed
 
 
@@ -664,6 +701,11 @@ async def update_invoice(
     if not invoice.irn:
         recompute_invoice(invoice, invoice.owner, invoice.client)
     await db.flush()
+
+    # A newly sent invoice or a changed due date may become overdue on a date
+    # whose earlier read was already cached.
+    _overdue_swept.pop(owner_id, None)
+    db.info.get("overdue_sweeps", {}).pop(owner_id, None)
 
     fresh = await reload_invoice(db, invoice.id)
     logger.info("Invoice id=%d updated by user id=%d.", invoice_id, owner_id)

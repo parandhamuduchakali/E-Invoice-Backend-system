@@ -1,0 +1,2 @@
+# Optional metadata-only API tracing and deterministic evaluation reporting.
+logfire==5.6.0

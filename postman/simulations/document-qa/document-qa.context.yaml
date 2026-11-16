@@ -1,0 +1,12 @@
+dependency: Azure OpenAI chat completions
+source: app/core/llm_extractor.py and Microsoft vision chat-completions documentation
+owner_search: skipped; CLI has no signed-in account
+claims:
+  - claim: Visual Q&A sends source evidence and PNG data URIs over HTTP.
+    status: verified
+    verification: scripts/verify_qa_provider.py passed against port 4011; simulation logged POST chat/completions 200.
+  - claim: Provider outage preserves evidence and returns an abstention.
+    status: verified
+    verification: Script passed with 503 response and max_attempts=1; simulation logged the 503 request.
+limitations:
+  - Mock validates transport and serialization, not model correctness or live deployment compatibility.

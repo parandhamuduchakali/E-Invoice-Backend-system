@@ -41,12 +41,15 @@ jobs:
           pip install \
             fastapi==0.141.1 'uvicorn[standard]==0.52.4' \
             sqlalchemy==2.0.35 aiosqlite==0.20.0 alembic==1.13.3 greenlet==3.1.1 \
-            'python-jose[cryptography]==3.5.0' bcrypt==5.0.0 python-multipart==0.0.32 \
+            PyJWT==2.15.1 'cryptography>=46.0.3' bcrypt==5.0.0 python-multipart==0.0.32 \
             'pydantic[email]==2.9.2' pydantic-settings==2.5.2 python-dotenv==1.2.3 \
             httpx==0.27.2 pytest==9.0.3 pytest-asyncio==1.4.0 ruff==0.6.9 \
             'numpy>=1.26,<2.4' opencv-contrib-python-headless==4.10.0.84 'pymupdf>=1.24' \
             arq==0.26.1 redis==5.0.8 'fakeredis>=2.23' \
             bandit==1.9.4 pip-audit==2.10.1
+
+      - name: Install telemetry and image preflight dependencies
+        run: pip install -r requirements-observability.txt Pillow==13.0.0
 
       - name: Lint
         run: ruff check app tests
@@ -62,12 +65,8 @@ jobs:
       # HTTP surface (FastAPI, Starlette, the JWT and multipart parsers); the
       # OCR stack that is not installed here is covered by the weekly image scan.
       #
-      # PYSEC-2026-1325 is ecdsa, pulled in by python-jose; it concerns ECDSA
-      # signing timing and has no fixed release. This application signs with
-      # HS256 only and never calls into ecdsa, so it is accepted rather than
-      # left to turn every run red.
       - name: Dependency vulnerabilities
-        run: pip-audit --strict --progress-spinner off --ignore-vuln PYSEC-2026-1325
+        run: pip-audit --strict --progress-spinner off
 
       - name: Test
         run: pytest -q
@@ -80,7 +79,7 @@ jobs:
       # Guards the extraction layer against silently getting worse. Replays
       # recorded OCR output, so it needs no model weights.
       - name: Extraction quality gate
-        run: python -m app.eval --fail-under 0.90
+        run: python -m app.eval --fail-under 0.99
 
       # A migration that cannot build the schema from nothing is not a migration.
       - name: Migrations build a schema from scratch
@@ -147,7 +146,7 @@ jobs:
           pip install \
             fastapi==0.141.1 'uvicorn[standard]==0.52.4' \
             sqlalchemy==2.0.35 asyncpg==0.31.0 alembic==1.13.3 greenlet==3.1.1 \
-            'python-jose[cryptography]==3.5.0' bcrypt==5.0.0 python-multipart==0.0.32 \
+            PyJWT==2.15.1 'cryptography>=46.0.3' bcrypt==5.0.0 python-multipart==0.0.32 \
             'pydantic[email]==2.9.2' pydantic-settings==2.5.2 python-dotenv==1.2.3 \
             httpx==0.27.2 arq==0.26.1 redis==5.0.8 \
             'numpy>=1.26,<2.4' opencv-contrib-python-headless==4.10.0.84 'pymupdf>=1.24'

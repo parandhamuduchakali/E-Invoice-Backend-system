@@ -83,7 +83,11 @@ def test_failed_job_and_transport_errors(engine: lp.LlamaParseEngine, monkeypatc
 
 def test_extract_document_uses_parser_and_extracts_gst_fields(engine: lp.LlamaParseEngine) -> None:
     """The service bypasses rasterisation and the field extractor works on the parser text."""
-    document = ocr_service.extract_document(b"%PDF-1.4 fake", "invoice.pdf", engine, dpi=300)
+    pymupdf = pytest.importorskip("pymupdf")
+    with pymupdf.open() as source:
+        source.new_page()
+        pdf_bytes = source.tobytes()
+    document = ocr_service.extract_document(pdf_bytes, "invoice.pdf", engine, dpi=300)
     assert document.engine == "llamaparse"
     assert document.source_type == "pdf"
     assert document.pages[0].width == 0  # nothing was rendered locally

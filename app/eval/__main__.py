@@ -4,7 +4,7 @@
     python -m app.eval
 
     # Gate a build on it
-    python -m app.eval --fail-under 0.90
+    python -m app.eval --fail-under 0.99
 
     # Re-record with the real engine after changing OCR settings, then score
     python -m app.eval --record --profile accurate --dpi 300
@@ -86,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fail-under", type=float, default=None, metavar="F1",
                         help="exit non-zero when mean macro F1 falls below this")
     parser.add_argument("--json", action="store_true", help="emit machine-readable output")
+    parser.add_argument("--logfire", action="store_true", help="send numeric evaluation results to configured Logfire")
     args = parser.parse_args(argv)
 
     names = args.documents or dataset.available()
@@ -123,7 +124,22 @@ def main(argv: list[str] | None = None) -> int:
             print()
 
     mean_f1 = sum(s.macro_f1 for s in scores) / len(scores)
-    print(f"mean macro F1 across {len(scores)} document(s): {mean_f1:.3f}")
+    if not args.json:
+        print(f"mean macro F1 across {len(scores)} document(s): {mean_f1:.3f}")
+
+    if args.logfire:
+        from app.config import get_settings
+        from app.core import observability
+
+        observability.configure(get_settings())
+        observability.record_evaluation("invoice-extraction-replay", [
+            {"case": "macro_f1", "passed": mean_f1 >= (args.fail_under or 0.99), "score": mean_f1},
+            {"case": "exact_match_rate", "passed": all(s.exact_match_rate >= 0.99 for s in scores),
+             "score": sum(s.exact_match_rate for s in scores) / len(scores)},
+        ])
+        flushed = observability.flush()
+        delivery = observability.delivery_status()
+        print(f"Logfire flush completed={flushed}; ingestion acknowledgements={delivery}", file=sys.stderr)
 
     if args.fail_under is not None and mean_f1 < args.fail_under:
         print(f"FAIL: {mean_f1:.3f} is below the --fail-under threshold {args.fail_under:.3f}", file=sys.stderr)

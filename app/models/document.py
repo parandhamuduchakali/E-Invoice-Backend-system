@@ -79,6 +79,7 @@ class Document(Base):
     page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     full_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     extracted_fields: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    retrieval_index: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     invoice_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("invoices.id", ondelete="SET NULL"), nullable=True, index=True

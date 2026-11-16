@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import field_validator, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The secret shipped in this repository. Usable for local development only —
@@ -95,6 +96,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # ── Application ────────────────────────────────────────────────────────
@@ -108,7 +110,7 @@ class Settings(BaseSettings):
     # (the admin); every other user must be created by a manager/admin.
     allow_self_registration: bool = True
     secret_key: str = DEV_SECRET_KEY
-    algorithm: str = "HS256"
+    algorithm: Literal["HS256"] = "HS256"
     access_token_expire_minutes: int = 30
     # Long-lived refresh tokens let the UI renew access tokens silently.
     refresh_token_expire_days: int = 7
@@ -293,6 +295,10 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_format: Literal["json", "text"] = "text"
     log_file: str = ""
+    # Optional metadata-only Pydantic Logfire telemetry. Never expose this in API schemas.
+    logfire_enabled: bool = False
+    logfire_token: SecretStr = SecretStr("")
+    logfire_service_name: str = "e-invoice-backend"
 
     # ── Derived properties ─────────────────────────────────────────────────
     @property
@@ -436,6 +442,35 @@ class Settings(BaseSettings):
                 )
         if problems:
             raise ValueError(" ".join(problems))
+        return self
+
+    @model_validator(mode="after")
+    def enforce_secure_transport_settings(self) -> Settings:
+        """Refuse debug/cleartext sessions outside development and invalid browser origins."""
+        for origin in self.origins_list:
+            if origin == "*" and self.environment == "development":
+                continue
+            parsed = urlsplit(origin)
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
+                    or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
+                raise ValueError("ALLOWED_ORIGINS must contain exact HTTP(S) origins without credentials, paths or queries.")
+        if self.frontend_url:
+            parsed = urlsplit(self.frontend_url)
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
+                    or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
+                raise ValueError("FRONTEND_URL must be an HTTP(S) origin without credentials, paths or queries.")
+        if self.environment != "development":
+            if self.debug:
+                raise ValueError("DEBUG must be false outside development.")
+            if self.refresh_cookie_enabled and not self.refresh_cookie_is_secure:
+                raise ValueError("Refresh cookies must use Secure outside development.")
+            if self.email_backend == "smtp" and self.smtp_port != 465 and not self.smtp_use_tls:
+                raise ValueError("SMTP must use STARTTLS or implicit TLS on port 465 outside development.")
+        for name in ("access_token_expire_minutes", "refresh_token_expire_days", "password_reset_token_expire_minutes",
+                     "login_rate_limit_attempts", "login_rate_limit_window_seconds", "upload_rate_limit_attempts",
+                     "upload_rate_limit_window_seconds", "ocr_max_file_mb", "ocr_max_pages", "ocr_max_concurrent_jobs"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name.upper()} must be greater than zero.")
         return self
 
     @model_validator(mode="after")

@@ -34,7 +34,7 @@ from app.core import auth_cookies, rate_limit
 from app.core.dependencies import get_current_user
 from app.core.permissions import workspace_id
 from app.database import get_db
-from app.exceptions import AppError
+from app.exceptions import AppError, InvalidTokenError, ServiceUnavailableError
 from app.middleware import caller_ip
 from app.models.audit import AuditAction
 from app.models.user import User
@@ -89,7 +89,12 @@ def _frontend_base_url(request: Request) -> str:
     origin = (request.headers.get("origin") or "").strip().rstrip("/")
     if origin and origin in {allowed.rstrip("/") for allowed in settings.origins_list}:
         return origin
-    return str(request.base_url).rstrip("/")
+    # Host is caller-controlled too. Even development reset emails must use a
+    # configured destination rather than reflecting the request's Host header.
+    for allowed in settings.origins_list:
+        if allowed != "*":
+            return allowed.rstrip("/")
+    raise ServiceUnavailableError("Configure FRONTEND_URL before requesting password resets.")
 
 
 @router.post(
@@ -249,6 +254,7 @@ async def mfa_setup(
     Raises:
         422 Unprocessable Entity: The second factor is already enabled.
     """
+    await mfa_service.lock_user(db, current_user)
     secret, url = mfa_service.begin_enrolment(current_user)
     await db.flush()
     return MfaSetupResponse(secret=secret, otpauth_url=url)
@@ -274,6 +280,7 @@ async def mfa_enable(
         401 Unauthorised: The code did not verify.
         422 Unprocessable Entity: No enrolment in progress, or already enabled.
     """
+    await mfa_service.lock_user(db, current_user)
     codes = mfa_service.confirm_enrolment(current_user, payload.code)
     await db.flush()
     tokens = auth_service.issue_tokens(current_user)
@@ -311,6 +318,7 @@ async def mfa_disable(
         401 Unauthorised: The code did not verify.
         422 Unprocessable Entity: The second factor is not enabled.
     """
+    await mfa_service.lock_user(db, current_user)
     mfa_service.disable(current_user, payload.code)
     await db.flush()
     await audit_service.record(
@@ -345,6 +353,7 @@ async def refresh(
     Raises:
         401 Unauthorised: No token presented, or the token is invalid, expired,
             revoked by a password reset, or the account is deactivated.
+        403 Forbidden: An untrusted browser origin presented the refresh cookie.
     """
     tokens = await auth_service.refresh_tokens(db, auth_cookies.presented(request, payload))
     return auth_cookies.attach(response, tokens)
@@ -371,6 +380,9 @@ async def logout(
     access token is stateless and simply falls out of the SPA's memory. To
     revoke every outstanding token at once, change the password, which bumps
     ``token_version``.
+
+    Cookie-authenticated requests from an untrusted browser origin are refused
+    with 403, before rotating/revoking a token or clearing the cookie.
     """
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
     auth_cookies.clear(response)
@@ -378,7 +390,12 @@ async def logout(
     # The body is read as well as the cookie, so an integration running with
     # REFRESH_TOKEN_IN_BODY can revoke its token instead of waiting a week for
     # it to expire on its own.
-    presented = auth_cookies.presented(request, payload)
+    try:
+        presented = auth_cookies.presented(request, payload)
+    except InvalidTokenError:
+        # A missing session is already signed out. Still expire any stale
+        # browser cookie and keep logout safe to retry.
+        return response
     if presented:
         # Revoked server-side, not merely dropped by the browser: a copy taken
         # earlier stops working now, not when it expires.

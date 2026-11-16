@@ -104,9 +104,59 @@ def test_pdf_to_images_renders_each_page() -> None:
     assert 800 < width < 850 and 1140 < height < 1200
 
 
-def test_pdf_to_images_respects_max_pages() -> None:
-    images = ocr_service.pdf_to_images(make_pdf(SAMPLE_TEXT, pages=5), dpi=72, max_pages=2)
-    assert len(images) == 2
+def test_pdf_to_images_rejects_excess_pages_before_rendering(monkeypatch) -> None:
+    def no_allocation(*args, **kwargs):
+        pytest.fail("page count must be checked before raster allocation")
+
+    monkeypatch.setattr(pymupdf.Page, "get_pixmap", no_allocation)
+    with pytest.raises(ocr_service.PayloadTooLargeError, match="5 pages.*2 page limit"):
+        ocr_service.pdf_to_images(make_pdf(SAMPLE_TEXT, pages=5), dpi=72, max_pages=2)
+
+
+def test_pdf_text_layer_rejects_excess_pages() -> None:
+    with pytest.raises(ocr_service.PayloadTooLargeError, match="3 pages.*2 page limit"):
+        ocr_service.pdf_text_layer(make_pdf(SAMPLE_TEXT, pages=3), max_pages=2)
+
+
+@pytest.mark.parametrize("parser", [False, True])
+def test_extract_document_rejects_excess_pdf_pages_before_engine_work(parser) -> None:
+    class Provider:
+        def parse_document(self, *args):
+            pytest.fail("oversized PDF must not be sent to the provider")
+
+    class Local:
+        def recognize(self, *args):
+            pytest.fail("oversized PDF must not reach local OCR")
+
+    with pytest.raises(ocr_service.PayloadTooLargeError, match="3 pages.*2 page limit"):
+        ocr_service.extract_document(
+            make_pdf(SAMPLE_TEXT, pages=3), "invoice.pdf", Provider() if parser else Local(),
+            dpi=72, max_pages=2,
+        )
+
+
+def test_direct_parser_rejects_excess_pdf_pages_before_upload() -> None:
+    class Provider:
+        def parse_document(self, *args):
+            pytest.fail("direct parser helper must validate before provider upload")
+
+    with pytest.raises(ocr_service.PayloadTooLargeError, match="3 pages.*2 page limit"):
+        ocr_service.parse_with_document_parser(
+            make_pdf(SAMPLE_TEXT, pages=3), "invoice.pdf", Provider(), max_pages=2
+        )
+
+
+def test_parser_excess_output_is_rejected_instead_of_silently_sliced() -> None:
+    from types import SimpleNamespace
+
+    class Provider:
+        def parse_document(self, *args):
+            return [SimpleNamespace(page_number=n, text="page") for n in (1, 2, 3)]
+
+    with pytest.raises(ocr_service.PayloadTooLargeError, match="3 pages.*2 page limit"):
+        ocr_service.parse_with_document_parser(
+            make_pdf(SAMPLE_TEXT), "invoice.pdf", Provider(), max_pages=2
+        )
 
 
 def test_pdf_to_images_rejects_garbage() -> None:
@@ -187,6 +237,72 @@ def test_extract_document_enforces_size_limit() -> None:
     with pytest.raises(Exception) as exc:
         ocr_service.extract_document(b"x" * (1024 * 1024 + 1), "big.pdf", FakeEngine(), max_mb=1)
     assert "1 MB" in str(exc.value)
+
+
+def test_pdf_pixel_limit_checked_before_raster_allocation(monkeypatch) -> None:
+    document = pymupdf.open()
+    document.new_page(width=20_000, height=20_000)
+    data = document.tobytes()
+    document.close()
+
+    def no_allocation(*args, **kwargs):
+        pytest.fail("oversized page must be rejected before get_pixmap")
+
+    monkeypatch.setattr(pymupdf.Page, "get_pixmap", no_allocation)
+    with pytest.raises(ocr_service.PayloadTooLargeError, match="pixel limit"):
+        ocr_service.pdf_to_images(data, dpi=72)
+
+
+def test_pdf_aggregate_limit_checked_before_first_raster(monkeypatch) -> None:
+    data = make_pdf(SAMPLE_TEXT, pages=2)
+    monkeypatch.setattr(ocr_service, "MAX_DOCUMENT_PIXELS", 600_000)
+
+    def no_allocation(*args, **kwargs):
+        pytest.fail("aggregate limit must be checked before rendering any page")
+
+    monkeypatch.setattr(pymupdf.Page, "get_pixmap", no_allocation)
+    with pytest.raises(ocr_service.PayloadTooLargeError, match="rendered document"):
+        ocr_service.pdf_to_images(data, dpi=72)
+
+
+def test_image_header_limit_checked_before_opencv_allocation(monkeypatch) -> None:
+    import struct
+    import zlib
+
+    data = bytearray(make_png())
+    data[16:24] = struct.pack(">II", 6000, 6000)
+    data[29:33] = struct.pack(">I", zlib.crc32(data[12:29]))
+
+    def no_allocation(*args, **kwargs):
+        pytest.fail("image header must be checked before imdecode")
+
+    monkeypatch.setattr(cv2, "imdecode", no_allocation)
+    with pytest.raises(ocr_service.PayloadTooLargeError, match="pixel limit"):
+        ocr_service.decode_image(bytes(data))
+
+
+def test_preview_bounds_native_pdf_raster(monkeypatch) -> None:
+    from app.services import document_qa
+
+    document = pymupdf.open()
+    document.new_page(width=20_000, height=20_000)
+    data = document.tobytes()
+    document.close()
+    original_render = pymupdf.Page.get_pixmap
+    sizes = []
+
+    def checked_render(page, *args, **kwargs):
+        matrix = kwargs["matrix"]
+        assert page.rect.width * matrix.a <= 1800.01
+        assert page.rect.height * matrix.d <= 1800.01
+        raster = original_render(page, *args, **kwargs)
+        sizes.append((raster.width, raster.height))
+        return raster
+
+    monkeypatch.setattr(pymupdf.Page, "get_pixmap", checked_render)
+    png = document_qa.render_page(data, "application/pdf", {"page_number": 1})
+    assert png.startswith(b"\x89PNG")
+    assert sizes and max(sizes[0]) <= 1800
 
 
 # ── Stage 4: invoice field extraction ──────────────────────────────────────

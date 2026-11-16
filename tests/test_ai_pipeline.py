@@ -230,7 +230,9 @@ def test_vision_submits_polls_and_returns_positioned_lines() -> None:
 
 
 def test_vision_pages_flow_into_the_document_pipeline_with_geometry() -> None:
-    result = ocr_service.extract_document(b"%PDF-1.4 fake", "inv.pdf", ScriptedVision().engine())
+    from tests.test_ocr import make_pdf
+
+    result = ocr_service.extract_document(make_pdf(["TAX INVOICE"]), "inv.pdf", ScriptedVision().engine())
     assert result.engine == "azure-vision"
     assert result.pages[0].width == 1700  # 8.5in at the default 200 dpi
     assert result.pages[0].lines[1].box  # positions kept, so the grid can be rebuilt
@@ -413,7 +415,8 @@ def test_run_ocr_falls_back_to_rules_when_the_model_fails() -> None:
     fields = document_service._extract_fields(_Doc(), _ocr_result(), llm)  # type: ignore[arg-type]
     assert fields.extraction_method == "rules"
     assert fields.gstins  # the rules still read the page
-    assert any("AI pipeline was requested but failed" in n and "rejected the key" in n for n in fields.extraction_notes)
+    assert any("AI pipeline was requested but failed" in n for n in fields.extraction_notes)
+    assert all("rejected the key" not in n for n in fields.extraction_notes)
 
 
 def test_run_ocr_with_no_llm_is_the_rules() -> None:

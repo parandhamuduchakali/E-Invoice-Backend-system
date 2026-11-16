@@ -11,6 +11,9 @@ __pycache__/
 # Never bake these in: real secrets, the dev database, uploaded documents,
 # and the OCR recordings are all either sensitive or environment-specific.
 .env
+.env.*
+.qa-verification/
+.logfire/
 *.db
 *.sqlite3
 uploads/

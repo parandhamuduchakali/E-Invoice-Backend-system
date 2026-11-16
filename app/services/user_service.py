@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core.permissions import (
     ASSIGNABLE_ROLES,
@@ -34,12 +35,28 @@ from app.schemas.user import (
     normalise_email,
 )
 from app.services.auth_service import issue_tokens
+from app.services.password_reset_service import invalidate_pending_resets
 
 logger = logging.getLogger(__name__)
 
 
 def _sync_admin_flag(user: User) -> None:
     user.is_admin = user.role == UserRole.ADMIN
+
+
+async def _bump_token_version(db: AsyncSession, user: User) -> None:
+    """Increment at the database so concurrent changes cannot share a version."""
+    version = (
+        await db.execute(
+            update(User).where(User.id == user.id)
+            .values(token_version=func.coalesce(User.token_version, 0) + 1)
+            .returning(User.token_version)
+            .execution_options(autoflush=False, synchronize_session=False)
+        )
+    ).scalar_one()
+    # SQL already persisted it. Marking this committed prevents a stale ORM
+    # flush from writing an earlier version over another transaction's value.
+    set_committed_value(user, "token_version", version)
 
 
 async def ensure_admin_exists(db: AsyncSession) -> bool:
@@ -216,6 +233,8 @@ async def update_member(
 
     if target.id == actor.id and ("role" in updates or updates.get("is_active") is False):
         raise PermissionDeniedError("You cannot change your own role or deactivate yourself.")
+    if target.id == actor.id and updates.get("password"):
+        raise PermissionDeniedError("Use the password-change endpoint and verify your current password.")
 
     # A workspace owner has no organization_id — they *are* the workspace. Every
     # member of it passes the visibility check above, so without this a second
@@ -226,7 +245,7 @@ async def update_member(
             "Only an administrator can change the workspace owner's account."
         )
 
-    new_role = updates.get("role", target.role)
+    new_role = updates.get("role") or target.role
     if "role" in updates and updates["role"] is not None:
         _check_role_assignable(actor, updates["role"])
         if actor.role != UserRole.ADMIN and target.role == UserRole.ADMIN:
@@ -249,12 +268,18 @@ async def update_member(
         target.client_id = None
 
     if "is_active" in updates and updates["is_active"] is not None:
+        if target.is_active != updates["is_active"]:
+            # Reactivating an account must never restore pre-deactivation
+            # access/refresh tokens or password-reset links.
+            await invalidate_pending_resets(db, target.id)
+            await _bump_token_version(db, target)
         target.is_active = updates["is_active"]
     if updates.get("full_name"):
         target.full_name = updates["full_name"]
     if updates.get("password"):
         target.hashed_password = hash_password(updates["password"])
-        target.token_version = (target.token_version or 0) + 1  # sign the member out everywhere
+        await invalidate_pending_resets(db, target.id)
+        await _bump_token_version(db, target)
 
     await db.flush()
     logger.info(
@@ -285,7 +310,8 @@ async def change_password(
     if not verify_password(current_password, user.hashed_password):
         raise AuthenticationError("Current password is incorrect.")
     user.hashed_password = hash_password(new_password)
-    user.token_version = (user.token_version or 0) + 1
+    await invalidate_pending_resets(db, user.id)
+    await _bump_token_version(db, user)
     await db.flush()
     logger.info("User id=%d changed their password; earlier sessions revoked.", user.id)
     return issue_tokens(user)
@@ -330,6 +356,8 @@ async def update_profile(db: AsyncSession, user: User, payload: UserUpdateReques
             "The seller profile lives on the workspace owner's account; ask the workspace manager to update it."
         )
 
+    if updates.get("email") and updates["email"] != user.email:
+        await invalidate_pending_resets(db, user.id)
     for field, value in updates.items():
         setattr(user, field, value)
 

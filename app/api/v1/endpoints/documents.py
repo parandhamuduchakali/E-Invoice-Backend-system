@@ -33,12 +33,7 @@ from app.core.ocr_engine import OcrBackend, ocr_engine_factory
 from app.core.permissions import Permission, require, resolve_workspace_id
 from app.core.pipelines import PipelineName
 from app.database import get_db
-from app.exceptions import (
-    BadRequestError,
-    ConflictError,
-    PayloadTooLargeError,
-    ServiceUnavailableError,
-)
+from app.exceptions import ServiceUnavailableError
 from app.models.audit import AuditAction
 from app.models.document import Document, DocumentStatus
 from app.models.user import User
@@ -142,11 +137,7 @@ async def upload_document(
     # Refused before anything is stored: an AI request on a server without
     # Azure configured must not leave a pending document behind.
     resolved = pipelines.resolve(pipeline, engine, settings)
-    data = await file.read()
-    if not data:
-        raise BadRequestError("Uploaded file is empty.")
-    if len(data) > settings.ocr_max_file_mb * 1024 * 1024:
-        raise PayloadTooLargeError(f"File exceeds the {settings.ocr_max_file_mb} MB limit.")
+    data = await document_service.read_upload(file, settings.ocr_max_file_mb)
 
     document, duplicate = await document_service.store_upload(
         db, owner_id=ws, uploaded_by_id=current_user.id,
@@ -159,7 +150,9 @@ async def upload_document(
     reprocess = not duplicate
     if duplicate:
         stored_method = (document.extracted_fields or {}).get("extraction_method", "rules")
-        reprocess = document.status != DocumentStatus.PROCESSED or stored_method != resolved.name
+        reprocess = document.status != DocumentStatus.PENDING and (
+            document.status != DocumentStatus.PROCESSED or stored_method != resolved.name
+        )
 
     await audit_service.record(
         db,
@@ -193,8 +186,7 @@ async def upload_document(
     if duplicate:
         # Re-running: the row must not keep the previous attempt's verdict while
         # the new one is in flight.
-        document.status = DocumentStatus.PENDING
-        document.error = None
+        await document_service.mark_pending(db, document)
 
     # Committed here rather than at the end of the request: whoever picks the
     # job up — a background task or a worker on another machine — opens its own
@@ -358,11 +350,7 @@ async def retry(
     settings = get_settings()
     resolved = pipelines.resolve(pipeline, engine, settings)
     document = await document_service.get_owned_document(db, document_id, ws)
-    if document.status == DocumentStatus.PENDING:
-        raise ConflictError(f"Document {document_id} is already being processed.")
-
-    document.status = DocumentStatus.PENDING
-    document.error = None
+    await document_service.mark_pending(db, document)
     await audit_service.record(
         db,
         action=AuditAction.DOCUMENT_OCR_RETRIED,
@@ -393,7 +381,7 @@ async def delete_document(
 ) -> None:
     """Removes the stored file and its record. Documents linked to an invoice are protected (409)."""
     doomed = await document_service.get_document(db, document_id, ws)
-    await document_service.delete_document(db, document_id, ws)
+    key = await document_service.delete_document(db, document_id, ws)
     await audit_service.record(
         db,
         action=AuditAction.DOCUMENT_DELETED,
@@ -404,3 +392,7 @@ async def delete_document(
         workspace_id=ws,
         changes=audit_service.context(filename=doomed.filename, status=doomed.status.value),
     )
+    # A failed audit or commit must leave the original file available to the
+    # rolled-back row. Only remove bytes once the metadata deletion is durable.
+    await db.commit()
+    await document_service.remove_stored_file(key)

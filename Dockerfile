@@ -20,9 +20,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY requirements.txt .
+COPY requirements*.txt ./
+ARG INSTALL_OBSERVABILITY=true
+ARG INSTALL_VISUAL_RETRIEVAL=false
 RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+    && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt \
+    && if [ "$INSTALL_OBSERVABILITY" = "true" ]; then /opt/venv/bin/pip install --no-cache-dir -r requirements-observability.txt; fi \
+    && if [ "$INSTALL_VISUAL_RETRIEVAL" = "true" ]; then /opt/venv/bin/pip install --no-cache-dir -r requirements-retrieval.txt; fi \
+    && /opt/venv/bin/pip check
 
 # ── Runtime ────────────────────────────────────────────────────────────────
 FROM python:3.13-slim AS runtime

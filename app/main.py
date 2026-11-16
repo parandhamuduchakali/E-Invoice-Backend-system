@@ -21,14 +21,15 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from starlette.types import Scope
 
 from app.api.v1.router import router as api_v1_router
 from app.config import get_settings
-from app.core import metrics
+from app.core import metrics, observability
 from app.database import engine, init_db
 from app.exceptions import register_exception_handlers
 from app.logging_config import setup_logging
-from app.middleware import RequestContextMiddleware
+from app.middleware import RequestBodyLimitMiddleware, RequestContextMiddleware
 
 settings = get_settings()
 
@@ -48,6 +49,15 @@ logger = logging.getLogger(__name__)
 # Paths the SPA fallback must never answer: anything under them belongs to the
 # API surface, so an unmatched one is a 404 rather than the app shell.
 _API_PREFIXES = ("api/", "docs", "redoc", "openapi.json", "health", "ready", "metrics")
+
+
+class PublicStaticFiles(StaticFiles):
+    """Serve compiled assets without exposing hidden configuration files."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        if any(part.startswith(".") for part in Path(path).parts):
+            return JSONResponse(status_code=404, content={"error": "NOT_FOUND", "detail": "File not found."})
+        return await super().get_response(path, scope)
 
 
 @asynccontextmanager
@@ -74,9 +84,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         settings.environment,
     )
     await init_db()
+    observability.configure(settings)
     logger.info("Application startup complete.")
 
     yield
+
+    observability.flush()
 
     logger.info("Application shutdown complete.")
 
@@ -103,8 +116,7 @@ def create_app() -> FastAPI:
     )
 
     # ── Middleware (outermost first) ───────────────────────────────────────
-    # Request id + one access line per request, in our log format.
-    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(RequestBodyLimitMiddleware, max_bytes=(settings.ocr_max_file_mb + 1) * 1024 * 1024)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.origins_list,
@@ -120,6 +132,10 @@ def create_app() -> FastAPI:
         logger.warning(
             "ALLOWED_HOSTS is empty — Host header filtering is disabled in production."
         )
+
+    # Starlette wraps the most recently added middleware on the outside, so
+    # correlation/metadata tracing also covers preflights and rejected hosts.
+    app.add_middleware(RequestContextMiddleware)
 
     # ── Exception handlers ─────────────────────────────────────────────────
     register_exception_handlers(app)
@@ -215,7 +231,7 @@ def mount_frontend(app: FastAPI, dist: str) -> bool:
 
     assets = root / "assets"
     if assets.is_dir():
-        app.mount("/assets", StaticFiles(directory=assets), name="frontend-assets")
+        app.mount("/assets", PublicStaticFiles(directory=assets), name="frontend-assets")
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa(full_path: str) -> Response:
@@ -228,6 +244,8 @@ def mount_frontend(app: FastAPI, dist: str) -> bool:
                 content={"error": "NOT_FOUND", "detail": f"No route matches /{full_path}."},
             )
         # Serve real files at the root (favicon, robots.txt …), else the SPA shell.
+        if any(part.startswith(".") for part in Path(full_path).parts):
+            return JSONResponse(status_code=404, content={"error": "NOT_FOUND", "detail": "File not found."})
         candidate = (root / full_path).resolve() if full_path else index
         if full_path and candidate.is_file() and root in candidate.parents:
             return FileResponse(candidate)

@@ -164,6 +164,7 @@ def setup_logging(
     # Third-party noise.
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
     logging.getLogger("paddlex").setLevel(logging.WARNING)
     logging.getLogger("ppocr").setLevel(logging.WARNING)
 

@@ -25,7 +25,6 @@ from app.core.ocr_engine import OcrBackend, backend_available, ocr_engine_factor
 from app.core.permissions import Permission, require, resolve_workspace_id
 from app.core.pipelines import PipelineName
 from app.database import get_db
-from app.exceptions import BadRequestError, PayloadTooLargeError
 from app.models.audit import AuditAction
 from app.models.user import User
 from app.schemas.ocr import OcrDocumentResponse, OcrStatusResponse, PipelineInfoResponse
@@ -83,17 +82,15 @@ async def extract_text(
     await rate_limit.check(f"user:{current_user.id}", kind="upload")
     settings = get_settings()
     resolved = pipelines.resolve(pipeline, engine, settings)
-    data = await file.read()
-    if not data:
-        raise BadRequestError("Uploaded file is empty.")
-    if len(data) > settings.ocr_max_file_mb * 1024 * 1024:
-        raise PayloadTooLargeError(f"File exceeds the {settings.ocr_max_file_mb} MB limit.")
+    data = await document_service.read_upload(file, settings.ocr_max_file_mb)
 
     filename = file.filename or "upload"
     document, duplicate = await document_service.store_upload(
         db, owner_id=ws, uploaded_by_id=current_user.id, filename=filename,
         content_type=file.content_type, data=data,
     )
+    if duplicate:
+        await document_service.mark_pending(db, document)
     logger.info(
         "OCR request from user id=%d: %s (%d bytes) → document id=%d%s.",
         current_user.id, filename, len(data), document.id, " (duplicate)" if duplicate else "",
@@ -114,15 +111,18 @@ async def extract_text(
             duplicate=duplicate, pipeline=resolved.name, synchronous=True,
         ),
     )
+    await db.commit()  # publish the pending claim before the expensive scan starts
 
     options = ocr_service.PreprocessOptions(enabled=preprocess, deskew=deskew, denoise=denoise, binarize=binarize)
     try:
-        outcome = await run_in_threadpool(
-            document_service.run_ocr, document, data, resolved.engine, llm=resolved.llm,
-            dpi=dpi or settings.ocr_dpi, max_pages=settings.ocr_max_pages,
-            max_mb=settings.ocr_max_file_mb, options=options, use_text_layer=use_text_layer,
-        )
+        async with document_service._slots():
+            outcome = await run_in_threadpool(
+                document_service.run_ocr, document, data, resolved.engine, llm=resolved.llm,
+                dpi=dpi or settings.ocr_dpi, max_pages=settings.ocr_max_pages,
+                max_mb=settings.ocr_max_file_mb, options=options, use_text_layer=use_text_layer,
+            )
     except Exception:
         await db.commit()  # keep the stored file + ``failed`` status for a retry
         raise
+    await db.commit()
     return ocr_response(document.id, outcome["document"], outcome["fields"], duplicate=duplicate)
